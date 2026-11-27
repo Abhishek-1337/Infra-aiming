@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Vendored Python env (torch ships .js/.mjs debug files): not our code.
+    "tinyserve/.venv/**",
   ]),
 ]);
 
