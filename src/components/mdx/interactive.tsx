@@ -31,9 +31,9 @@ export function Lab({
   return (
     <section
       id={`lab-${id}`}
-      className={`not-prose my-10 scroll-mt-20 overflow-hidden rounded-lg border-2 ${
-        done ? "border-accent" : "border-fg/80"
-      } bg-panel`}
+      className={`not-prose my-10 scroll-mt-20 overflow-hidden rounded-lg border bg-panel ${
+        done ? "border-accent" : "border-line"
+      }`}
     >
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-panel-2 px-5 py-3">
         <span className="font-mono text-xs font-bold uppercase tracking-wider">Lab</span>
@@ -194,7 +194,7 @@ export function Pre(props: ComponentProps<"pre">) {
             /* clipboard blocked */
           }
         }}
-        className="absolute right-2 top-2 rounded border border-white/15 bg-white/5 px-2 py-0.5 font-mono text-[11px] text-white/70 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+        className="absolute right-2 top-2 rounded border border-line bg-panel px-2 py-0.5 font-mono text-[11px] text-muted opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
       >
         {copied ? "copied" : "copy"}
       </button>

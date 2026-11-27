@@ -21,7 +21,7 @@ export function Callout({
 }) {
   const s = calloutStyle[type];
   return (
-    <div className={`not-prose my-6 rounded-md border-l-4 px-4 py-3 ${s.box}`}>
+    <div className={`not-prose my-6 rounded-lg border px-4 py-3 ${s.box}`}>
       <div className="mb-1 font-mono text-xs font-semibold uppercase tracking-wider text-muted">
         {title ?? s.label}
       </div>
@@ -86,7 +86,7 @@ export function GoDeeper({ links, title }: { links: Link[]; title?: string }) {
 /** A checkpoint in the running tinyserve project. */
 export function Project({ stage, title, children }: { stage?: string; title: string; children: ReactNode }) {
   return (
-    <section className="not-prose my-10 overflow-hidden rounded-lg border-2 border-warn bg-panel">
+    <section className="not-prose my-10 overflow-hidden rounded-lg border border-line bg-panel">
       <header className="flex flex-wrap items-center gap-2 border-b border-line bg-warn-soft px-5 py-3">
         <span className="rounded bg-warn px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-white dark:text-black">
           tinyserve{stage ? ` · ${stage}` : ""}
@@ -125,7 +125,7 @@ export function NoGpu({ title, children }: { title?: string; children: ReactNode
 
 export function KeyIdea({ children }: { children: ReactNode }) {
   return (
-    <div className="not-prose my-6 border-y-2 border-fg py-4 text-lg font-medium leading-snug">
+    <div className="not-prose my-6 rounded-lg bg-accent-soft px-5 py-4 text-lg font-medium leading-snug">
       {children}
     </div>
   );
