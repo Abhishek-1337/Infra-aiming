@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { modules, phases } from "@/lib/modules";
 import { ModuleDot } from "@/components/site/ModuleStatus";
+import { ContinueLearning } from "@/components/site/ContinueLearning";
 
 const loop = [
   { k: "Predict", d: "Use a simulator to guess: will it fit? how fast? how much?" },
@@ -24,108 +25,148 @@ const sims = [
 export default function Home() {
   return (
     <div>
-      <section className="grid-bg border-b border-line">
-        <div className="mx-auto max-w-7xl px-4 py-16 md:py-24">
-          <div className="max-w-3xl rounded-lg border border-line bg-bg/95 p-6 md:p-10">
-            <div className="font-mono text-xs uppercase tracking-widest text-accent">A field guide for software engineers</div>
+      <section className="border-b border-line">
+        <div className="mx-auto max-w-7xl px-4 py-14 md:py-20">
+          <div className="max-w-3xl">
+            <div className="font-mono text-xs uppercase tracking-widest text-accent">
+              A friendly field guide · no GPU required to start
+            </div>
             <h1 className="mt-3 text-4xl font-bold leading-[1.05] tracking-tight md:text-6xl">
-              Learn AI infrastructure by running it yourself.
+              Understand the machines behind AI, one small experiment at a time.
             </h1>
-            <p className="mt-5 text-lg text-muted">
-              From <code className="rounded bg-panel-2 px-1 font-mono text-base">nvidia-smi</code> to a multi-model LLM
-              platform on Kubernetes. Short explanations, browser simulators, hands-on labs on real GPUs, and plenty of
-              &quot;what happens if…?&quot;
+            <p className="mt-5 max-w-2xl text-lg leading-relaxed text-muted">
+              What actually happens when you chat with an AI? This guide answers that with short lessons, playful
+              simulators that run in your browser, and hands-on labs — most of which work on the laptop you already
+              have.
             </p>
-            <div className="mt-8 flex flex-wrap gap-3">
-              <Link href="/learn/orientation" className="rounded-md bg-fg px-5 py-2.5 font-semibold text-bg hover:opacity-90">
+            <div className="mt-4 flex flex-wrap gap-x-6 gap-y-1 font-mono text-xs text-muted">
+              <span>{modules.length} modules</span>
+              <span>{phases.length} phases</span>
+              <span>{sims.length} simulators</span>
+              <span>1 capstone project</span>
+            </div>
+            <div className="mt-7 flex flex-wrap gap-3">
+              <Link
+                href="/learn/orientation"
+                className="rounded-md bg-fg px-5 py-2.5 font-semibold text-bg hover:opacity-90"
+              >
                 Start at module 00 →
               </Link>
-              <Link href="/roadmap" className="rounded-md border border-line bg-panel px-5 py-2.5 font-semibold hover:bg-panel-2">
+              <Link
+                href="/roadmap"
+                className="rounded-md border border-line bg-panel px-5 py-2.5 font-semibold hover:bg-panel-2"
+              >
                 See the roadmap
               </Link>
-              <Link href="/playground" className="rounded-md border border-line bg-panel px-5 py-2.5 font-semibold hover:bg-panel-2">
-                Just let me play
-              </Link>
             </div>
+            <p className="mt-4 text-sm text-muted">
+              Zero setup for lesson one — it runs entirely in your browser. Go at your own pace; twenty minutes a
+              day still gets you there.
+            </p>
+          </div>
+          <div className="mt-10 max-w-3xl">
+            <ContinueLearning />
           </div>
         </div>
       </section>
 
-      <section className="mx-auto max-w-7xl px-4 py-16">
+      <section className="mx-auto max-w-7xl px-4 py-12">
         <h2 className="font-mono text-xs uppercase tracking-widest text-muted">How you learn here</h2>
-        <div className="mt-4 grid gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
+        <ol className="mt-4 grid gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
           {loop.map((s, i) => (
-            <div key={s.k} className="bg-panel p-5">
+            <li key={s.k} className="bg-panel p-5">
               <div className="font-mono text-xs text-muted">0{i + 1}</div>
               <div className="mt-1 text-xl font-semibold">{s.k}</div>
-              <p className="mt-2 text-sm text-muted">{s.d}</p>
-            </div>
+              <p className="mt-2 text-sm leading-relaxed text-muted">{s.d}</p>
+            </li>
           ))}
-        </div>
+        </ol>
       </section>
 
-      <section className="mx-auto max-w-7xl px-4 pb-16">
-        <div className="flex items-end justify-between gap-4">
-          <h2 className="text-2xl font-bold tracking-tight">The path: {modules.length} modules, {phases.length} phases</h2>
-          <Link href="/roadmap" className="text-sm text-accent hover:underline">
+      <section className="mx-auto max-w-7xl px-4 pb-14">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-2xl font-bold tracking-tight">The syllabus</h2>
+            <p className="mt-1 text-sm text-muted">
+              Your pace, your order — start at the top, skip what you know, and come back anytime.
+            </p>
+          </div>
+          <Link href="/roadmap" className="shrink-0 text-sm text-accent hover:underline">
             Full roadmap →
           </Link>
         </div>
-        <div className="mt-6 grid gap-6 md:grid-cols-2 lg:grid-cols-3">
-          {phases.map((p) => (
-            <div key={p.id} className="rounded-lg border border-line bg-panel">
-              <div className="border-b border-line p-4">
-                <div className="font-semibold">{p.title}</div>
-                <p className="mt-1 text-sm text-muted">{p.tagline}</p>
+        <div className="mt-6 space-y-10">
+          {phases.map((p, pi) => (
+            <div key={p.id}>
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="font-mono text-xs text-muted">Phase {pi + 1}</span>
+                <h3 className="text-lg font-bold tracking-tight">{p.title.replace(/^Phase \d+ · /, "")}</h3>
               </div>
-              <ul className="p-2">
+              <p className="mt-1 text-sm text-muted">{p.tagline}</p>
+              <ol className="mt-3 divide-y divide-line overflow-hidden rounded-lg border border-line bg-panel">
                 {modules
                   .filter((m) => m.phase === p.id)
                   .map((m) => (
                     <li key={m.slug}>
-                      <Link href={`/learn/${m.slug}`} className="flex items-start gap-2 rounded-md px-2 py-2 text-sm hover:bg-panel-2">
-                        <span className="mt-1.5">
-                          <ModuleDot slug={m.slug} />
+                      <Link
+                        href={`/learn/${m.slug}`}
+                        className="group flex items-center gap-3 px-4 py-3 hover:bg-panel-2"
+                      >
+                        <ModuleDot slug={m.slug} />
+                        <span className="w-7 shrink-0 font-mono text-xs text-muted">
+                          {String(m.num).padStart(2, "0")}
                         </span>
-                        <span className="font-mono text-xs text-muted">{String(m.num).padStart(2, "0")}</span>
-                        <span>{m.title}</span>
+                        <span className="min-w-0 flex-1 truncate font-medium group-hover:text-accent">
+                          {m.title}
+                        </span>
+                        <span className="hidden shrink-0 font-mono text-xs text-muted sm:inline">{m.duration}</span>
+                        <span aria-hidden className="shrink-0 text-muted transition-transform group-hover:translate-x-0.5">
+                          →
+                        </span>
                       </Link>
                     </li>
                   ))}
-              </ul>
+              </ol>
             </div>
           ))}
         </div>
       </section>
 
       <section className="border-y border-line bg-panel">
-        <div className="mx-auto max-w-7xl px-4 py-16">
+        <div className="mx-auto max-w-7xl px-4 py-14">
           <h2 className="text-2xl font-bold tracking-tight">Simulators: break things without a GPU bill</h2>
-          <p className="mt-2 max-w-2xl text-muted">
+          <p className="mt-2 max-w-2xl leading-relaxed text-muted">
             Every simulator is a back-of-envelope model you can poke at. They&apos;re deliberately simple, so you can
             see the mechanism, then check it against reality in the labs.
           </p>
-          <div className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <ul className="mt-8 grid gap-x-8 gap-y-1 sm:grid-cols-2 lg:grid-cols-3">
             {sims.map((s) => (
-              <Link key={s.name} href={s.href} className="group rounded-lg border border-line bg-bg p-4 hover:border-accent">
-                <div className="font-semibold group-hover:text-accent">{s.name}</div>
-                <p className="mt-1 text-sm text-muted">{s.d}</p>
-              </Link>
+              <li key={s.name} className="border-b border-line">
+                <Link href={s.href} className="group flex items-baseline justify-between gap-3 py-3">
+                  <span>
+                    <span className="font-medium group-hover:text-accent">{s.name}</span>
+                    <span className="mt-0.5 block text-sm text-muted">{s.d}</span>
+                  </span>
+                  <span aria-hidden className="shrink-0 text-muted transition-transform group-hover:translate-x-0.5">
+                    →
+                  </span>
+                </Link>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
       </section>
 
-      <section className="mx-auto max-w-7xl px-4 py-16">
-        <div className="grid gap-8 md:grid-cols-2">
+      <section className="mx-auto max-w-7xl px-4 py-14">
+        <div className="grid max-w-5xl gap-8 md:grid-cols-2">
           <div>
             <h2 className="text-2xl font-bold tracking-tight">Who this is for</h2>
-            <p className="mt-3 text-muted">
-              Software engineers who can write code, use a terminal and have touched Docker, and who want to own the
-              infrastructure that runs AI models: deploy LLMs yourself, make them fast and cheap, and keep them up.
-              No ML research background needed. We cover the model internals you need, and stop there.
+            <p className="mt-3 leading-relaxed text-muted">
+              Curious builders: if you can write a little code and open a terminal, you&apos;re ready. You&apos;ll
+              learn how the machines behind AI work — running real models yourself, making them fast and affordable,
+              and keeping them up. No ML degree needed; every new term is explained where it first appears.
             </p>
-            <p className="mt-3 text-muted">
+            <p className="mt-3 leading-relaxed text-muted">
               <b className="text-fg">No GPU? No problem.</b> Every GPU lab has a free alternative: Colab or Kaggle
               GPUs, your laptop&apos;s CPU or Apple Silicon, or simulated GPUs.{" "}
               <Link href="/learn/orientation#no-gpu-guide" className="text-accent underline-offset-2 hover:underline">
@@ -135,7 +176,7 @@ export default function Home() {
           </div>
           <div>
             <h2 className="text-2xl font-bold tracking-tight">What it isn&apos;t</h2>
-            <p className="mt-3 text-muted">
+            <p className="mt-3 leading-relaxed text-muted">
               Not a deep course on any single tool, and not the final word. Each module ends with <b>Go deeper</b> links
               to the docs, papers and books where the real depth lives. Think of this as the map, plus enough hands-on
               time that the map makes sense.
