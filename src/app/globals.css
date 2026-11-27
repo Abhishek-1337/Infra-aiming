@@ -20,8 +20,8 @@
   --info-soft: #e1e9fb;
   --violet: #6d3fc0;
   --violet-soft: #ece4fa;
-  --code-bg: #1d2024;
-  --code-fg: #e6e6e1;
+  --code-bg: #eceee8;
+  --code-fg: #23272b;
 }
 
 .dark {
@@ -92,8 +92,9 @@ body {
   background-position: -1px -1px;
 }
 
-/* Lesson prose tuned to the theme */
+/* Lesson prose tuned to the theme: comfortable measure, generous rhythm */
 .lesson {
+  line-height: 1.8;
   --tw-prose-body: var(--fg);
   --tw-prose-headings: var(--fg);
   --tw-prose-links: var(--accent);
@@ -128,6 +129,11 @@ body {
   --tw-prose-invert-td-borders: var(--line);
 }
 
+/* Main article column reads at a comfortable size; nested callouts keep their own scale */
+#lesson-article > .lesson {
+  font-size: 1.075rem;
+}
+
 .dark .lesson {
   line-height: 1.8;
 }
@@ -147,11 +153,42 @@ body {
 .lesson :where(h2) {
   scroll-margin-top: 5rem;
   border-top: 1px solid var(--line);
-  padding-top: 1.5rem;
+  padding-top: 2rem;
+  margin-top: 3rem;
+  font-size: 1.45em;
+  letter-spacing: -0.01em;
 }
 
 .lesson :where(h3) {
   scroll-margin-top: 5rem;
+  margin-top: 2.25rem;
+}
+
+.lesson :where(p),
+.lesson :where(ul),
+.lesson :where(ol) {
+  margin-top: 1.1em;
+  margin-bottom: 1.1em;
+}
+
+.lesson :where(li) {
+  margin-top: 0.35em;
+  margin-bottom: 0.35em;
+}
+
+.lesson :where(blockquote) {
+  border-left: 2px solid var(--accent);
+  background: var(--panel);
+  border-radius: 0 6px 6px 0;
+  padding: 0.75rem 1.25rem;
+  font-style: normal;
+}
+
+.lesson :where(thead th) {
+  background: var(--panel-2);
+  font-size: 0.82em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .lesson :where(code):not(:where(pre code)) {
