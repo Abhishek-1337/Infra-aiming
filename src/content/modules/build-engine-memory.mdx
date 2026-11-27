@@ -1,0 +1,409 @@
+## The problem you built into module 07
+
+Your contiguous KV cache reserves `max_model_len` slots for every running sequence. That's simple and safe: a sequence can never run out of room mid-generation. It's also very wasteful.
+
+A chat request with a 128-token prompt and a 64-token answer needs about 200 slots, but it reserves 2,048. **Over 90% of the reserved memory never holds a single token.** That was exactly the state of LLM serving before vLLM: the PagedAttention paper measured that existing systems used only 20–40% of their KV cache memory for actual tokens.
+
+Measured on tinyserve (M4 CPU), with the **same 377 MB of KV memory** (8,192 token slots) and 16 concurrent clients:
+
+| KV design | Who runs | Output tok/s | TTFT p50 |
+|---|---|---|---|
+| Contiguous: 4 seats × 2,048 slots | 4 at a time, 12 queue | 148 | 5,153 ms |
+| Paged: 512 blocks × 16 slots | all 16 | **326** | **307 ms** |
+
+Same model, same memory, same math: **2.2× the throughput and 17× lower TTFT**, from bookkeeping alone. This module builds that bookkeeping, then the three features that come with it: **preemption**, **chunked prefill** and **prefix caching**.
+
+Before the next section, use the calculator to predict. How many concurrent 8k-context sequences fit in Llama 3.1 8B's leftover memory on an L4? What changes if each request really uses only 1k tokens and the engine could allocate exactly that?
+
+<VramCalculator defaultModel="llama-8b" defaultGpu="l4" />
+
+## Paged KV: memory as blocks
+
+Borrow the operating system's answer to the same problem, **virtual memory with pages**:
+
+- Split the slot pool into **blocks** of `block_size` tokens (16 is the usual default).
+- Each sequence has a **block table**: logical block *i* (its tokens `16i … 16i+15`) maps to some physical block id.
+- Allocate a new block only when the sequence crosses into it.
+
+```text
+seq A  tokens 0-15 → block 7   tokens 16-31 → block 2   tokens 32-37 → block 9 (6 of 16 used)
+seq B  tokens 0-15 → block 4   tokens 16-20 → block 0 (5 of 16 used)
+free:  1 3 5 6 8 10 11 …
+```
+
+Waste is now at most `block_size − 1` slots per sequence, in its last block. The model code from module 07 doesn't change at all, because it only ever sees slot indices. Only the mapping changes:
+
+```python
+# contiguous (module 07)
+slot = seq.slot_base * max_model_len + pos
+# paged (module 08)
+slot = seq.block_table[pos // block_size] * block_size + pos % block_size
+```
+
+That's the whole trick at the API level. vLLM's PagedAttention *kernel* goes further: it reads K/V block by block straight from the table instead of gathering into a padded tensor like tinyserve does. That difference shows up when you race the two at the end of this module.
+
+## The block manager
+
+```python
+class BlockManager:
+    def __init__(self, num_blocks, block_size, enable_prefix_caching=False):
+        self.ref_count = [0] * num_blocks
+        self.free = OrderedDict((b, None) for b in range(num_blocks))   # LRU order
+        self.cached = {}      # block hash -> block id    (prefix caching)
+        self.hash_of = {}     # block id   -> block hash
+
+    def blocks_needed(self, seq, n_new):
+        total = seq.num_computed_tokens + n_new
+        return max(0, ceil(total / self.block_size) - len(seq.block_table))
+
+    def allocate(self, seq, n_new) -> bool:
+        n = self.blocks_needed(seq, n_new)
+        if n > len(self.free):
+            return False                      # caller decides: wait, or preempt someone
+        for _ in range(n):
+            seq.block_table.append(self._take_free_block())
+        return True
+
+    def free_seq(self, seq):
+        for b in reversed(seq.block_table):   # tail first: evicted before the shareable head
+            self.ref_count[b] -= 1
+            if self.ref_count[b] == 0:
+                self.free[b] = None           # back on the free list (still cached, see below)
+        seq.block_table = []
+```
+
+Why **ref counts**? Because with prefix caching, two sequences can point at the same physical block. A block is only free when nobody uses it.
+
+How to size the pool: `--num-kv-blocks auto` turns a memory budget into blocks, using the formula you already know.
+
+```python
+bytes_per_token = 2 * layers * kv_heads * head_dim * dtype_bytes   # 46,080 for SmolLM2-135M fp32
+num_blocks = kv_cache_memory_bytes // (bytes_per_token * block_size)
+```
+
+vLLM does the same thing at startup. It runs a dummy forward pass to measure peak activation memory, subtracts that and the weights from `gpu_memory_utilization × total`, and turns the rest into blocks. The `# GPU blocks` line in vLLM's startup log is this number.
+
+<PyRunner
+  title="Contiguous vs paged: how many sequences fit?"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+SLOTS = 8192            # KV memory, in token slots
+MAX_LEN = 2048          # contiguous mode reserves this per sequence
+BLOCK = 16
+
+# Real traffic: most requests are short, a few are long.
+lengths = np.clip(rng.lognormal(mean=5.3, sigma=0.8, size=10_000).astype(int), 16, MAX_LEN)
+print(f"request length: median {np.median(lengths):.0f}, p95 {np.percentile(lengths, 95):.0f}, max {lengths.max()}")
+
+contig_seats = SLOTS // MAX_LEN
+blocks = SLOTS // BLOCK
+need = np.ceil(lengths / BLOCK).astype(int)
+paged_seats = int(np.searchsorted(np.cumsum(need), blocks))   # greedily fill with arriving requests
+
+used_c = lengths[:contig_seats].sum() / (contig_seats * MAX_LEN)
+used_p = lengths[:paged_seats].sum() / (need[:paged_seats].sum() * BLOCK)
+print(f"contiguous: {contig_seats} concurrent sequences, {used_c:.0%} of reserved slots hold tokens")
+print(f"paged:      {paged_seats} concurrent sequences, {used_p:.0%} of allocated slots hold tokens")
+
+for bs in (1, 8, 16, 32, 128, 512):
+    waste = (np.ceil(lengths / bs) * bs - lengths).mean()
+    print(f"block_size={bs:4d}: avg wasted slots per sequence = {waste:6.1f}")
+print("\\nWhy not block_size=1? Think about the block table size and kernel efficiency.")
+`}
+/>
+
+## Preemption: when memory runs out mid-flight
+
+Paging creates a new failure mode. With contiguous reservation a running sequence could never run out of room. Now it can: ten sequences all growing at once may need an eleventh block that doesn't exist.
+
+The scheduler's options:
+
+1. **Refuse to admit** new sequences when the free list is low. That helps, but running sequences still grow.
+2. **Preempt.** Pick a victim, free its blocks, and put it back on the waiting queue. vLLM's default victim is the most recently admitted sequence (it loses the least work, and it's fair to earlier arrivals).
+
+What happens to the victim's KV?
+
+- **Recompute** (vLLM's default, and tinyserve's): throw it away. When the sequence is rescheduled, it re-prefills `prompt + everything generated so far`. Prefill is efficient batched compute, so this is often cheaper than it sounds.
+- **Swap**: copy its blocks to CPU memory and copy them back later. That costs PCIe bandwidth and CPU RAM, and it's complex. vLLM's newer engine dropped it in favour of recompute.
+
+```python
+# scheduler.schedule(), running pass
+while not self.kv.allocate(seq, n):
+    candidates = self.running[i:]                      # never someone already scheduled this step
+    victim = candidates[self.policy.pick_victim(candidates)]   # FCFS: the newest
+    self.running.remove(victim)
+    self.kv.free(victim); victim.num_computed_tokens = 0       # recompute later
+    out.preempted.append(victim)
+    if victim is seq:
+        break                                          # we preempted ourselves: skip this step
+self.waiting[:0] = reversed(out.preempted)             # they go to the FRONT of the queue
+```
+
+Correctness check: with greedy decoding, a preempted and recomputed sequence must produce **exactly** the same tokens. tinyserve's tests force this with 12 blocks of 4 tokens for 6 sequences, and the output still matches Hugging Face token for token.
+
+**M4 CPU, concurrency 16, KV shrunk to 40 blocks (640 slots):** 30 preemptions, throughput down from 326 to 135 tok/s, TTFT p50 up to 5.6 s. In production, a non-zero `vllm:num_preemptions_total` (module 15) is an early warning that you're out of KV memory for your traffic.
+
+## Chunked prefill: protecting the people already talking
+
+A 2,000-token prompt arrives while 15 users are streaming. If its whole prefill runs in one step, that step is long, and **all 15 streams stall** for its duration. Users see a frozen cursor.
+
+Chunked prefill caps the tokens in one step (`--max-num-batched-tokens`). Decodes are scheduled first (1 token each), and the newcomer's prompt fills whatever budget is left, possibly over several steps. tinyserve gets this almost for free: `n = min(remaining, budget)` was already in the scheduler.
+
+**M4 CPU, 512-word prompts, concurrency 8:**
+
+| Budget | TTFT p50 / p95 | ITL p50 / **p95** | Output tok/s |
+|---|---|---|---|
+| 512 tokens | 1,164 / 2,059 ms | 49 / **394 ms** | 86.5 |
+| 32 tokens | 3,842 / 4,526 ms | 51 / **52 ms** | 72.8 |
+
+A small budget removed the 400 ms stalls completely and paid for it in TTFT. Production engines use budgets of 2k–16k tokens on GPUs. It's the same trade-off at a different scale. vLLM's newer engine has chunked prefill on by default.
+
+## Prefix caching: never compute the same prompt twice
+
+Every chat request repeats the system prompt. Every turn of a conversation repeats the history. Every RAG query over the same document repeats the document. Their K/V would be identical, so why recompute it?
+
+Make **full blocks content-addressable**. A block's identity is the hash of its tokens *and everything before them*, because K/V depends on the whole prefix:
+
+```python
+def block_hash(prev_hash, tokens):          # chain: block i's hash covers blocks 0..i
+    return hash((prev_hash, tuple(tokens)))
+```
+
+- **After a step** (`cache_full_blocks`): every block that just became full gets a hash, registered as `cached[hash] = block_id`.
+- **Before a new sequence's first prefill** (`match_prefix`): walk its prompt block by block and look up each hash. On a hit, reuse the block (`ref_count += 1`) and skip those tokens (`num_computed_tokens += block_size`). Always leave at least one token to compute, so the step still produces logits.
+- **When the last user frees a block**, it goes back on the free list *but keeps its hash*. A later request can revive it. Only when the allocator actually needs the memory does it evict, and the least recently freed block goes first (LRU).
+
+**M4 CPU, every prompt = the same 600 words + 32 unique words, concurrency 4:** TTFT p50 went from 813 ms to **103 ms**, and request throughput from 2.1 to **5.9 req/s**. The cache-aware router in module 10 is built on the same idea.
+
+<Callout type="warn" title="Prefix caching is a side channel">
+If tenant A's prompt is cached, tenant B gets a faster TTFT when they send the same prefix. With careful timing, B can probe what A has been sending. Module 18 covers isolating caches per tenant (vLLM supports a per-request cache salt for exactly this).
+</Callout>
+
+<Lab id="build-engine-memory-paged" title="Implement the paged KV cache, preemption and prefix caching" level="advanced" time="3–4 h" env="laptop CPU, Apple Silicon or Colab T4">
+
+<Step n={1} title="block_manager.py + unit tests">
+
+Implement `allocate`, `free_seq`, ref counts and an LRU free list. Write unit tests *before* wiring it into the engine:
+
+- allocation is on demand (10 tokens with block size 4 is 3 blocks; growing to 12 is still 3; 13 is 4)
+- running out returns `False` and changes nothing
+- `free_seq` returns every block
+
+</Step>
+
+<Step n={2} title="PagedKVCache">
+
+Same slot-pool storage as `ContiguousKVCache`. `slots()` uses the block table, `allocate()` and `free()` delegate to the block manager. Add `--kv-cache paged|contiguous` and `--num-kv-blocks`.
+
+</Step>
+
+<Step n={3} title="Preemption">
+
+Add the preempt-on-allocation-failure loop to the scheduler. Test with an absurdly small cache (`num_kv_blocks=12, block_size=4`, 6 prompts). The output must still equal Hugging Face's, and `num_preemptions` must be greater than 0.
+
+</Step>
+
+<Step n={4} title="Prefix caching">
+
+Add `match_prefix` and `cache_full_blocks`. Write two tests: (a) a second request with a shared prefix gets hits; (b) a block that was freed and evicted is *not* matched afterwards. Then rerun the whole correctness suite with `enable_prefix_caching=True`.
+
+</Step>
+
+<Hint>
+
+The subtle bugs, in the order people usually hit them:
+
+1. **Matching the entire prompt.** If every prompt token is cached, the step has nothing to compute and produces no logits. Cap matches at `(len(prompt) - 1) // block_size` blocks.
+2. **Hashing a block before its K/V is written.** Only hash blocks that are fully *computed* (`num_computed_tokens // block_size`), after the step.
+3. **Reviving a free block** without removing it from the free list. The allocator then hands it to someone else while you're reading it.
+4. **Forgetting the chain.** Hashing only a block's own tokens makes "the cat sat" at position 0 and at position 512 collide, but their K/V differ (RoPE and the attention context differ).
+
+</Hint>
+
+<Solution>
+
+The reference is `tinyserve/block_manager.py`, `kv_cache.py` and `scheduler.py`, with tests in `tinyserve/tests/` (18 passing). In the reference engine, contiguous and paged modes share `AttnMeta` and the model completely; the only difference is `slots()`. If your paged mode needs changes inside the model, revisit the module 07 design.
+
+</Solution>
+
+</Lab>
+
+<Lab id="build-engine-memory-experiments" title="Break it: memory pressure, chunk sizes, shared prefixes" level="intermediate" time="60–90 min" env="the engine from the previous lab">
+
+<Step n={1} title="Contiguous vs paged at equal memory">
+
+Give both the same memory and bench at concurrency 16:
+
+```bash
+python -m tinyserve.server --kv-cache contiguous --max-num-seqs 4 --max-model-len 2048 --port 8000
+python -m tinyserve.server --num-kv-blocks 512 --block-size 16 --port 8000   # 512 × 16 = 4 × 2048
+python -m tinyserve.bench --num-prompts 64 --concurrency 16 --input-len 128 --output-len 64
+```
+
+</Step>
+
+<Step n={2} title="Force preemption">
+
+Restart with `--num-kv-blocks 40` and run the same bench. Then `curl localhost:8000/health` for the preemption count. Predict TTFT and throughput first.
+
+</Step>
+
+<Step n={3} title="Chunked prefill">
+
+Long prompts, mixed traffic. Compare `--max-num-batched-tokens 512` and `32` with `--input-len 512 --output-len 64 --concurrency 8`. Look at **ITL p95**, not the mean.
+
+</Step>
+
+<Step n={4} title="Prefix caching">
+
+`--shared-prefix-len 600 --input-len 32 --output-len 16 --concurrency 4`, with and without `--enable-prefix-caching`. Then try `--block-size 64`. Do hits go up or down? Why?
+
+</Step>
+
+<Solution>
+
+M4 CPU reference numbers (from `tinyserve/RESULTS.md`):
+
+| Experiment | Result |
+|---|---|
+| Contiguous 4×2048 vs paged 512×16 | 148 vs 326 tok/s; TTFT p50 5,153 vs 307 ms |
+| Paged, 40 blocks | 30 preemptions; 135 tok/s; TTFT p50 5,558 ms |
+| Budget 512 vs 32 (512-word prompts) | ITL p95 394 vs 52 ms; TTFT p50 1,164 vs 3,842 ms |
+| Prefix caching off vs on | TTFT p50 813 vs 103 ms; 2.1 vs 5.9 req/s |
+
+Larger blocks mean fewer hits for prefixes that aren't block-aligned: only *full* blocks are shareable, so up to `block_size − 1` tokens of every shared prefix are recomputed.
+
+</Solution>
+
+</Lab>
+
+## Race it against vLLM
+
+You now have a small engine with the same architecture as vLLM's. Run both on **the same hardware, model and bench command**, and explain the gap. Your bench works against both because both speak the OpenAI API.
+
+<Lab id="build-engine-memory-race" title="tinyserve vs vLLM, same GPU, same bench" level="advanced" time="60 min" env="Colab/Kaggle T4 (free) or any NVIDIA GPU. CPU-only: vLLM's CPU backend or llama-server">
+
+<Step n={1} title="Pick a model both can run">
+
+`Qwen/Qwen2.5-0.5B-Instruct` in float16 is a good fit for a T4. It's Llama-architecture with q/k/v bias, and tinyserve supports it.
+
+</Step>
+
+<Step n={2} title="Run tinyserve, then vLLM (one at a time on a 16 GB card)">
+
+```bash
+# tinyserve
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --device cuda --dtype float16 \
+  --kv-cache-memory-gb 4 --max-num-seqs 64 --enable-prefix-caching --port 8000 &
+python -m tinyserve.bench --model Qwen/Qwen2.5-0.5B-Instruct --concurrency 1  --num-prompts 32
+python -m tinyserve.bench --model Qwen/Qwen2.5-0.5B-Instruct --concurrency 32 --num-prompts 256
+# stop it, then vLLM
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --dtype half --max-num-seqs 64 --port 8000 &
+# same two bench commands
+```
+
+</Step>
+
+<Step n={3} title="Explain the gap, layer by layer">
+
+Use the module 02 roofline. The weights of a 0.5B fp16 model are about 1 GB. At the T4's ~320 GB/s, the floor is about 3 ms per decode step. How far above that floor is each engine at concurrency 1? At concurrency 32?
+
+</Step>
+
+<Hint>
+
+On a CPU-only machine, run vLLM's CPU backend (check its installation docs for your platform). Or compare against `llama-server` with a GGUF of the same model (`-np 16` for 16 parallel slots). The comparison is less apples-to-apples, but the analysis is the same.
+
+</Hint>
+
+<Solution>
+
+Expect vLLM to win by a large factor, typically several times at concurrency 1 and more under load. Don't take that from this page; measure it. The usual suspects, in roughly descending order:
+
+1. **Python and kernel-launch overhead per step.** tinyserve launches hundreds of small kernels per layer, and Python sits between each. At batch 1, a T4 spends more time *waiting for the next launch* than computing. vLLM captures decode in **CUDA graphs**: the whole step is replayed with one launch. On the M4, tinyserve's batch-1 decode is about 12 ms per token on **both** CPU and GPU (MPS), even though the weights alone should take about 3 ms. That's the overhead signature.
+2. **Attention.** tinyserve gathers every sequence's whole context into a padded tensor every layer, every step. vLLM's kernels read the paged blocks in place (FlashAttention / FlashInfer).
+3. **Fused kernels.** RMSNorm, RoPE, SiLU×mul, residual adds: each is a separate pass over memory in tinyserve, and fused into one in vLLM.
+4. **Scheduling and batch preparation in Python.** Building `AttnMeta` with Python lists every step. vLLM prepares inputs with vectorized code and overlaps CPU work with GPU work.
+5. **Sampling.** A per-sequence Python loop vs one batched kernel.
+
+Module 09 attacks 1 and 3 with a profiler, CUDA graphs and a Triton kernel. Write down your gap now so you can see how much of it you close.
+
+</Solution>
+
+</Lab>
+
+<Project stage="08" title="Checkpoint: a real engine">
+
+Tag `stage-08-paged`. Your engine now has, in a few hundred lines of Python, every core concept in vLLM's scheduler:
+
+- continuous batching
+- a paged KV cache with a block manager
+- preemption by recompute
+- chunked prefill
+- prefix caching
+
+In `RESULTS.md`, add the four memory experiments and the race against vLLM, with a ranked list of where you think the gap comes from. Module 09 will check your guesses with a profiler.
+
+</Project>
+
+<Curiosity>
+
+- vLLM's `--block-size` defaults to 16. Why not 1, which wastes nothing? Why not 256? (Think about the block table size, kernel memory-access patterns, and prefix-cache hit granularity.)
+- With recompute preemption, a 4k-token conversation preempted at token 3,900 must re-prefill 3,900 tokens. When would swapping to CPU memory win? Estimate both using PCIe bandwidth and your measured prefill speed.
+- Two requests share a 1,000-token prefix but use different `temperature` values. Can they share KV blocks? What about different LoRA adapters (module 19)?
+- Why does prefix caching need a hash *chain* rather than a hash of each block's tokens? Construct two prompts that would collide without the chain.
+- SGLang uses a radix tree over tokens instead of block hashes (RadixAttention). What can a tree do that a hash map of blocks can't?
+
+</Curiosity>
+
+<Notebook id="build-engine-memory-notes" prompt="Your contiguous-vs-paged, preemption, chunked-prefill and prefix-cache numbers, and your ranked explanation of the vLLM gap:" />
+
+<Quiz
+  id="build-engine-memory"
+  questions={[
+    {
+      q: "With the same KV memory, why does a paged cache serve more concurrent requests than a contiguous one?",
+      options: ["Paged attention computes less", "It allocates blocks as sequences actually grow instead of reserving max_model_len per request", "It compresses K/V", "It uses CPU memory"],
+      answer: 1,
+      explain: "Waste drops from 'max_model_len minus actual length' per request to at most block_size − 1 slots."
+    },
+    {
+      q: "In recompute-style preemption, what happens to the victim sequence?",
+      options: ["It is cancelled with an error", "Its KV blocks are freed; later it re-prefills its prompt plus all tokens generated so far", "Its KV is compressed", "It continues on the CPU"],
+      answer: 1,
+      explain: "Generated tokens are kept, so with greedy decoding the final output is identical; only compute is repeated."
+    },
+    {
+      q: "Lowering --max-num-batched-tokens (chunked prefill) mainly trades…",
+      options: ["Memory for accuracy", "Higher TTFT for long prompts in exchange for smoother inter-token latency for everyone else", "Throughput for memory", "Nothing, it's free"],
+      answer: 1,
+      explain: "M4 CPU: ITL p95 394 → 52 ms, TTFT p50 1.2 → 3.8 s."
+    },
+    {
+      q: "Why must a prefix-cache block hash include the previous block's hash?",
+      options: ["To make hashing faster", "K/V for a block depends on every earlier token (positions and attention context), not just its own tokens", "Python requires it", "To support sampling"],
+      answer: 1,
+      explain: "Identical tokens at different positions or after different prefixes have different K/V."
+    },
+    {
+      q: "At batch 1, tinyserve decodes at about the same speed on the M4 CPU and the M4 GPU. The most likely cause is:",
+      options: ["The GPU is broken", "Per-step overhead (Python, many small kernel launches) dominates, not memory bandwidth or FLOPs", "The model is too big", "MPS doesn't support float16"],
+      answer: 1,
+      explain: "The weights should stream in about 3 ms, but each step takes about 12 ms. CUDA graphs and kernel fusion (module 09) attack exactly this."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Efficient Memory Management for LLM Serving with PagedAttention (vLLM, SOSP '23)", url: "https://arxiv.org/abs/2309.06180", type: "paper", note: "The paper behind this module. Read sections 3–4 now that you've built it." },
+    { title: "SARATHI: chunked prefills and piggybacked decodes", url: "https://arxiv.org/abs/2308.16369", type: "paper", note: "Where chunked prefill comes from, with the latency analysis." },
+    { title: "SGLang: RadixAttention", url: "https://arxiv.org/abs/2312.07104", type: "paper", note: "Prefix caching with a radix tree instead of block hashes." },
+    { title: "vLLM docs: automatic prefix caching design", url: "https://docs.vllm.ai/en/latest/design/prefix_caching.html", type: "docs", note: "How production vLLM hashes and evicts blocks. Compare it with yours." },
+    { title: "vLLM v1 scheduler source", url: "https://github.com/vllm-project/vllm/tree/main/vllm/v1/core", type: "repo", note: "The production version of scheduler.py and block_manager.py." },
+    { title: "nano-vllm", url: "https://github.com/GeeeekExplorer/nano-vllm", type: "repo", note: "A compact implementation with paged KV, prefix caching and CUDA graphs. Diff it against tinyserve." }
+  ]}
+/>

@@ -1,0 +1,634 @@
+## The gap module 08 left you with
+
+At the end of module 08 you measured something odd. On an M4, tinyserve decodes SmolLM2-135M at batch 1 in about **12–14 ms per token**, whether it runs on the CPU or on the Apple GPU. But a decode step only has to read the weights once:
+
+| | Value (M4, measured with `python -m tinyserve.profiling`) |
+|---|---|
+| Weight bytes a decode step reads (fp32, CPU) | 538 MB |
+| M4 memory bandwidth (spec, roughly) | ~120 GB/s |
+| **Roofline floor** (bytes ÷ bandwidth) | **~4.5 ms** |
+| What we measure | **12.3–14 ms**, 99% of it inside `model.forward` |
+| Same on the M4 GPU (fp16, 269 MB → floor ~2.2 ms) | ~12–18 ms |
+
+We're at **3× the floor on the CPU and 5–8× on the GPU**. The math isn't the problem (decode does about 2 FLOPs per weight byte), and neither is bandwidth. Something else eats the time. This module teaches you to **see** where time goes, then to write the code that takes it back: CUDA and Triton kernels, kernel fusion and CUDA graphs.
+
+<KeyIdea>
+A GPU is only fast when it's busy. Small-batch decode is a stream of a thousand tiny kernels, and for most of that time the GPU is idle, waiting for the CPU to launch the next one. Profilers show you the gaps. Fusion and CUDA graphs close them.
+</KeyIdea>
+
+## The GPU execution model in 5 minutes
+
+You write a **kernel**: a function that runs once per **thread**. You launch it over a **grid** of **thread blocks**:
+
+```text
+kernel<<<grid, block>>>(args)           e.g. <<<262144, 256>>>  →  67M threads
+
+grid ─┬─ block 0 ─┬─ warp 0  = threads 0..31   ← executes in lockstep (SIMT)
+      │           ├─ warp 1  = threads 32..63
+      │           └─ ...
+      ├─ block 1        ← each block runs on ONE SM, start to finish
+      └─ ...            ← blocks are independent: any order, any SM
+```
+
+| Concept | What it is | Why you care |
+|---|---|---|
+| **SM** (streaming multiprocessor) | The GPU's "core". T4: 40, A100: 108, H100: 132 | Fewer than ~1 block per SM = idle hardware |
+| **Warp** | 32 threads executing the same instruction | Divergent `if`s inside a warp run both branches. Memory accesses are issued per warp |
+| **Block** | Up to 1,024 threads sharing **shared memory** and `__syncthreads()` | The unit of cooperation and of scheduling |
+| **Occupancy** | Resident warps per SM ÷ the max | GPUs hide memory latency by switching warps. Too few warps and they stall |
+| **Tensor cores** | Matrix-multiply units (FP16/BF16/FP8/TF32) | 8–16× the FLOPs of the regular cores. cuBLAS/cuDNN use them; naive kernels don't |
+
+The trick that makes GPUs fast is **latency hiding**. A global-memory load takes ~400–800 cycles. Instead of waiting, the SM switches to another warp whose data is ready. Enough warps in flight and the memory system stays saturated.
+
+## The memory hierarchy
+
+| Level | Size (H100 / T4) | Bandwidth | Latency | Scope |
+|---|---|---|---|---|
+| Registers | 256 KB per SM | ~ | 1 cycle | one thread |
+| Shared memory / L1 | up to 228 KB per SM / 64 KB | ~10–30 TB/s aggregate | ~30 cycles | one block |
+| L2 cache | 50 MB / 4 MB | ~5–10 TB/s | ~200 cycles | whole GPU |
+| HBM / GDDR (global) | 80 GB / 16 GB | 3.35 TB/s / 320 GB/s | ~500 cycles | whole GPU + host copies |
+
+Every performance technique in this module is about **moving fewer bytes through the slow levels**:
+
+- **Coalescing:** make each warp's 32 loads hit one contiguous chunk, so the memory system does 1 transaction, not 32.
+- **Tiling:** load a block of data into shared memory once and reuse it many times.
+- **Fusion:** keep intermediates in registers instead of writing them to HBM and reading them back.
+
+## Your first kernel
+
+```cuda
+__global__ void vector_add(const float* a, const float* b, float* c, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;   // my global thread index
+  if (i < n) c[i] = a[i] + b[i];                    // guard: the grid may overshoot n
+}
+
+int threads = 256;
+int blocks = (n + threads - 1) / threads;           // round up
+vector_add<<<blocks, threads>>>(a, b, c, n);
+```
+
+One addition per 12 bytes moved, so this kernel is a pure **bandwidth benchmark**. A good GPU runs it at 80–90% of the spec-sheet bandwidth. The full program, with timing via `cudaEvent` and a `cudaMemcpy` device-to-device reference, is in `tinyserve/tinyserve/kernels/cuda/vector_add.cu`.
+
+## Coalescing: the same math, 10× the speed
+
+Inside a warp, the hardware merges the 32 threads' addresses into as few 32-byte **sectors** as possible:
+
+```text
+coalesced  (thread i reads a[i]):        32 × 4 B = 128 B → 4 sectors,  100% useful
+strided    (thread i reads a[i * 1024]): 32 sectors × 32 B = 1024 B,    12.5% useful
+```
+
+In matrix multiply this is the difference between mapping `threadIdx.x` to a **column** of C (neighbouring threads read neighbouring elements of B) and mapping it to a **row** (neighbouring threads read elements a whole row apart). Predict how much it matters, then count:
+
+<PyRunner
+  title="Count memory transactions per warp"
+  code={`
+# How many 32-byte sectors does one warp touch? (float32 = 4 bytes)
+SECTOR = 32
+
+def sectors(addresses):
+    return len({a // SECTOR for a in addresses})
+
+def warp_access(stride_elems, elem_bytes=4):
+    addrs = [t * stride_elems * elem_bytes for t in range(32)]
+    s = sectors(addrs)
+    useful = 32 * elem_bytes
+    return s, s * SECTOR, useful / (s * SECTOR)
+
+print("stride  sectors  bytes moved  efficiency")
+for stride in [1, 2, 4, 8, 32, 1024]:
+    s, moved, eff = warp_access(stride)
+    print(f"{stride:>6}  {s:>7}  {moved:>11}  {eff:>9.0%}")
+
+# Tiling: global-memory loads for an N x N matmul
+N, TILE = 2048, 32
+naive = 2 * N**3              # every multiply-add loads one A and one B element
+tiled = 2 * N**3 // TILE      # each loaded element is reused TILE times from shared memory
+print()
+print(f"naive matmul global loads: {naive/1e9:.1f} G floats = {naive*4/1e9:.0f} GB")
+print(f"tiled (TILE={TILE}):        {tiled/1e9:.2f} G floats = {tiled*4/1e9:.1f} GB")
+# Try: TILE = 16 or 64. What limits how big a tile can be? (hint: shared memory per block)
+`}
+/>
+
+(Caches soften the naive numbers in practice. That's why the measured gap is smaller than this count suggests. The direction is right.)
+
+## Shared-memory tiling
+
+The tiled kernel has each block load a `32×32` tile of A and of B into `__shared__` memory, `__syncthreads()`, then has every thread do 32 multiply-adds from the fast copy:
+
+```cuda
+__shared__ float As[TILE][TILE], Bs[TILE][TILE];
+for (int t = 0; t < N / TILE; t++) {
+  As[ty][tx] = A[row * N + t * TILE + tx];     // each thread loads ONE element (coalesced)
+  Bs[ty][tx] = B[(t * TILE + ty) * N + col];
+  __syncthreads();                              // the whole tile is now in shared memory
+  for (int k = 0; k < TILE; k++) acc += As[ty][k] * Bs[k][tx];
+  __syncthreads();                              // don't overwrite while others still read
+}
+```
+
+cuBLAS goes several steps further: register tiling, vectorized loads, double buffering, and above all **tensor cores**. That's why you'll call cuBLAS for GEMMs and write custom kernels for the glue *around* them.
+
+<Lab id="gpu-programming-profiling-cuda" title="CUDA C: vector add, then three matmuls against cuBLAS" level="intermediate" time="60 min" env="any NVIDIA GPU with nvcc: Colab/Kaggle T4 (free) works">
+
+<NoGpu title="Read, predict, and count instead">
+
+Colab's free T4 is the easiest route: `nvcc` is preinstalled, and you run everything from cells with `!`. Without any GPU:
+
+1. Read `vector_add.cu` and `matmul.cu` and write down, for each matmul kernel, which array accesses are coalesced.
+2. Use the transaction counter above to predict the ratio between the uncoalesced and coalesced kernels, and between naive and tiled.
+3. Compare your predictions with the expected T4 ranges in the solution. The programs use only the CUDA runtime and cuBLAS, so when you do get 30 minutes on a GPU, the lab runs unchanged.
+
+</NoGpu>
+
+<Step n={1} title="Get the code onto the GPU machine">
+
+```bash
+# Colab cell (prefix with !), or a shell on a GPU box
+git clone <your-fork-of-this-guide> && cd <repo>/tinyserve/tinyserve/kernels/cuda
+nvidia-smi --query-gpu=name,memory.total --format=csv
+nvcc --version
+```
+
+No repo? Copy the two `.cu` files from the guide's `tinyserve/tinyserve/kernels/cuda/` folder.
+
+</Step>
+
+<Step n={2} title="Vector add: how close to peak bandwidth?">
+
+```bash
+make vector_add ARCH=sm_75     # sm_75 = T4, sm_80 = A100, sm_89 = L4/4090, sm_90 = H100
+./vector_add                   # 64M floats
+./vector_add 67108864 32       # 32 threads per block
+./vector_add 67108864 1024
+./vector_add 1024              # tiny n
+```
+
+Write down GB/s for each, plus the spec-sheet bandwidth (T4: 320 GB/s).
+
+</Step>
+
+<Step n={3} title="Matmul: uncoalesced vs coalesced vs tiled vs cuBLAS">
+
+```bash
+make matmul ARCH=sm_75
+./matmul 1024
+./matmul 2048
+./matmul 4096 3
+```
+
+Compute each kernel's percentage of the GPU's FP32 peak (T4: ~8 TFLOP/s FP32 without tensor cores).
+
+</Step>
+
+<Hint>
+
+For the tiny `n=1024` vector add, the "bandwidth" collapses. The kernel takes a few microseconds, and you're mostly measuring launch latency. Keep that number: it's the same effect that hurts LLM decode.
+
+</Hint>
+
+<Solution>
+
+Expected ballpark on a **T4** (not measured by us; your numbers will differ):
+
+| Kernel | Expected |
+|---|---|
+| vector_add, 256 threads | ~220–270 GB/s (70–85% of 320) |
+| cudaMemcpy D2D | similar or slightly higher |
+| vector_add, n = 1024 | a few GB/s: launch-bound |
+| matmul naive, uncoalesced | ~50–200 GFLOP/s |
+| matmul naive, coalesced | ~400–900 GFLOP/s |
+| matmul tiled | ~800–1,800 GFLOP/s |
+| cuBLAS sgemm | ~4,000–5,000 GFLOP/s |
+
+The two naive kernels do **identical arithmetic**, and only the thread-to-data mapping differs. Tiling helps more on larger N. cuBLAS stays 2–5× ahead of a simple tiled kernel, which is why inference engines call it (or CUTLASS) for GEMMs. Max error is around `1e-3` against cuBLAS because of different summation order in FP32, which is fine.
+
+</Solution>
+
+</Lab>
+
+## Fusion: the cheapest speedup for memory-bound ops
+
+Look at RMSNorm, which runs twice per layer:
+
+```python
+x = x.float()                                   # read T×H fp16, write T×H fp32
+x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)   # pow, mean, add, rsqrt, mul
+return weight * x.to(dtype)                     # cast, mul
+```
+
+Every line is a separate kernel that reads its input from HBM and writes its output back. That's around 6 kernels and roughly 10 full passes over the activations, all to compute something that needs **one read and one write**. A fused kernel loads a row into registers, does all the math there and stores the result once.
+
+| | Kernels | HBM traffic (per row of H values) | Launch cost |
+|---|---|---|---|
+| PyTorch eager RMSNorm | ~6 | ~10 × H × bytes | ~6 launches |
+| Fused RMSNorm | 1 | 2 × H × bytes | 1 launch |
+
+The same goes for SwiGLU's `silu(gate) * up` (2 kernels and a full intermediate tensor become 1 kernel), for RoPE, and for residual add + norm. Production engines fuse all of these, and **FlashAttention** is the extreme case: the entire attention computation in one kernel, so the T×T score matrix never touches HBM.
+
+There's a second, cheaper kind of fusion: **GEMM fusion**. q, k and v all read the same input, so concatenate their weight matrices and do one GEMM. Same for `gate` and `up`. tinyserve's `kernels.fuse_projections(model)` does this: **211 matmuls per decode step become 121** (counted with the profiler: 30 layers × 7 projections + lm_head, versus 30 × 4 + 1).
+
+## Triton: kernels in Python
+
+[Triton](https://triton-lang.org) lets you write a kernel per **block of data** instead of per thread. You think in tiles, and the compiler handles coalescing, shared memory and vectorization. Here is tinyserve's fused RMSNorm (`tinyserve/kernels/triton_kernels.py`):
+
+```python
+@triton.jit
+def _rmsnorm_kernel(X, W, Y, x_row_stride, y_row_stride, N, eps, BLOCK: tl.constexpr):
+    row = tl.program_id(0)                       # one program per row (token)
+    cols = tl.arange(0, BLOCK)                   # BLOCK = next power of 2 ≥ hidden size
+    mask = cols < N
+    x = tl.load(X + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / N              # the reduction happens in registers
+    rstd = 1.0 / tl.sqrt(var + eps)
+    w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(Y + row * y_row_stride + cols, (x * rstd * w).to(Y.dtype.element_ty), mask=mask)
+
+def rmsnorm_triton(x, weight, eps):
+    x2 = x.reshape(-1, x.shape[-1])
+    y = torch.empty_like(x2)
+    _rmsnorm_kernel[(x2.shape[0],)](x2, weight, y, x2.stride(0), y.stride(0), x2.shape[1], eps,
+                                    BLOCK=triton.next_power_of_2(x2.shape[1]))
+    return y.view(x.shape)
+```
+
+tinyserve dispatches through `tinyserve.kernels`: `kernels.rmsnorm(...)` uses Triton when the tensor is on CUDA and Triton is installed, and the plain PyTorch reference otherwise. The model calls it when `--use-triton-kernels` is on, so the flag is safe everywhere and only does something on NVIDIA GPUs.
+
+<Lab id="gpu-programming-profiling-triton" title="Fused RMSNorm and SiLU×mul in Triton: correct first, then fast" level="intermediate" time="45–60 min" env="NVIDIA GPU (Colab/Kaggle T4 is fine), torch + triton (preinstalled on Colab)">
+
+<NoGpu title="Run the kernels on CPU with Triton's interpreter">
+
+Triton has an interpreter mode, `TRITON_INTERPRET=1`, that runs kernels on the CPU with numpy. It's slow and useless for timing, but perfect for **correctness**. Triton ships Linux wheels only, so on a Mac use a Linux container:
+
+```bash
+cd tinyserve
+docker run --rm -it -v "$PWD:/src" -w /src python:3.12-slim bash
+pip install triton numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+TRITON_INTERPRET=1 python -c "
+import torch
+from tinyserve.kernels.triton_kernels import rmsnorm_triton
+from tinyserve.kernels.reference import rmsnorm_ref
+x, w = torch.randn(7, 576), torch.randn(576)
+print((rmsnorm_triton(x, w, 1e-5) - rmsnorm_ref(x, w, 1e-5)).abs().max())"
+```
+
+We ran exactly this (Triton 3.9, Linux arm64 container on an M4). Max error was **9.5e-7** in fp32 and **0.0078** in fp16, the latter because the reference rounds to fp16 before applying the weight. SiLU×mul: **4.8e-7**. Steps 1 and 2 below work in interpreter mode. Skip step 3's timing.
+
+</NoGpu>
+
+<Step n={1} title="Check correctness against the PyTorch reference">
+
+```python
+import torch
+from tinyserve.kernels.triton_kernels import rmsnorm_triton, silu_mul_triton
+from tinyserve.kernels.reference import rmsnorm_ref, silu_mul_ref
+
+for dtype in (torch.float32, torch.float16):
+    x = torch.randn(4096, 576, device="cuda", dtype=dtype)
+    w = torch.randn(576, device="cuda", dtype=dtype)
+    torch.testing.assert_close(rmsnorm_triton(x, w, 1e-5), rmsnorm_ref(x, w, 1e-5), atol=1e-2, rtol=1e-2)
+print("ok")
+```
+
+Then run the repo's tests on the GPU: `pytest tests/test_kernels.py -v`. The Triton tests run automatically when CUDA is present.
+
+</Step>
+
+<Step n={2} title="Benchmark: fused vs eager, and vs torch.compile">
+
+```python
+import triton.testing as tt
+
+for T in (1, 16, 256, 4096):           # decode batch sizes ... a big prefill
+    x = torch.randn(T, 576, device="cuda", dtype=torch.float16)
+    w = torch.randn(576, device="cuda", dtype=torch.float16)
+    eager = tt.do_bench(lambda: rmsnorm_ref(x, w, 1e-5))
+    fused = tt.do_bench(lambda: rmsnorm_triton(x, w, 1e-5))
+    comp = torch.compile(rmsnorm_ref)
+    comp(x, w, 1e-5)                    # compile once
+    compiled = tt.do_bench(lambda: comp(x, w, 1e-5))
+    gbs = 2 * x.numel() * 2 / (fused * 1e-3) / 1e9
+    print(f"T={T:>5}  eager {eager*1000:7.1f} us  triton {fused*1000:7.1f} us  compile {compiled*1000:7.1f} us  ({gbs:.0f} GB/s)")
+```
+
+</Step>
+
+<Step n={3} title="Turn it on in tinyserve">
+
+```bash
+python -m tinyserve.profiling --device cuda --batch 8 --mode timing
+python -m tinyserve.profiling --device cuda --batch 8 --mode timing --use-triton-kernels --fuse-projections
+```
+
+</Step>
+
+<Hint>
+
+At `T=1` the fused kernel can be *slower* per microsecond of GPU time than you'd expect, but it is still one launch instead of six. Look at wall-clock time, not just kernel time. `torch.compile` generates Triton kernels too: if yours is close to `torch.compile`, you've done well.
+
+</Hint>
+
+<Solution>
+
+Expected on a **T4** (not measured by us):
+
+- Correctness: fp32 errors around `1e-6`, fp16 around `1e-3`.
+- `T=4096` (the bandwidth-bound regime): eager ~6 kernels, roughly 3–6× slower than fused. The Triton kernel should reach a good fraction of 320 GB/s.
+- `T=1..16` (decode): every version takes a few microseconds and is **launch-bound**. Fusion helps mainly by cutting the number of launches, and the same goes for the end-to-end decode step.
+- In tinyserve, kernels + GEMM fusion alone give a modest gain at batch 1, because the step is still a long chain of separate launches. That's what CUDA graphs are for (lab 4).
+
+</Solution>
+
+</Lab>
+
+## Launch overhead: why small-batch decode is slow
+
+Count what one decode step of a 30-layer model actually launches:
+
+```text
+per layer:  2 RMSNorms (~6 ops each) + 4 attention projections + RoPE (~8 ops)
+            + KV write + gather + SDPA + 3 MLP projections + silu + mul + 2 residual adds
+            ≈ 40–50 ops per layer  →  ~1,300–1,500 ops per step, plus the lm_head and sampling
+```
+
+Each op costs the **CPU** roughly 5–20 µs in Python, PyTorch dispatch and the CUDA driver, whether the kernel does a lot of work or almost none. At batch 1 most kernels finish in a few microseconds, so the GPU spends its time **waiting for the next launch**. The profiler counts this for you: tinyserve's eager decode step issues **211 matmuls** and about **7,600 aten calls** (counting nested calls; M4 CPU, `--mode torch`).
+
+<Callout type="tip" title="Predict first">
+
+Before the next simulator, estimate with these numbers. 1,400 launches × 8 µs ≈ **11 ms** of CPU time per step. The memory floor for SmolLM2-135M in fp16 on a T4 is 269 MB ÷ 320 GB/s ≈ **0.84 ms**. Which one wins at batch 1? At batch 64? The simulator below only models the memory and compute rooflines, not launch overhead. So when your measured number is far *above* it at small batch, launch overhead is the usual suspect.
+
+</Callout>
+
+<DecodeSpeedSim />
+
+## Profiling: stop guessing
+
+Three tools at three zoom levels:
+
+| Tool | Answers | Command |
+|---|---|---|
+| **torch.profiler** | Which ops take time? How many per step? Works on CPU, MPS, CUDA | `torch.profiler.profile(...)`, then `prof.key_averages().table()`, plus `export_chrome_trace` → open in [Perfetto](https://ui.perfetto.dev) |
+| **Nsight Systems** (`nsys`) | The whole timeline: CPU threads, CUDA API calls, kernels, memcpys, NVTX ranges. **Where are the gaps?** | `nsys profile -t cuda,nvtx,osrt -o out python app.py` |
+| **Nsight Compute** (`ncu`) | One kernel in depth: achieved bandwidth, occupancy, stall reasons, roofline | `ncu --set full -k regex:rmsnorm -c 5 -o rep python app.py` |
+
+**NVTX ranges** label regions of your code on the Nsight timeline. tinyserve wraps each engine step in four named ranges, `schedule`, `prepare`, `forward` and `sample`, via `tinyserve.profiling.prof_range`. They cost nothing until a profiling mode is on.
+
+How to read a timeline:
+
+| You see | It means | Try |
+|---|---|---|
+| Kernels back-to-back, GPU row full | GPU-bound | Better kernels, quantization, bigger batch for efficiency |
+| Short kernels with **gaps** between them | CPU/launch-bound | Fusion, CUDA graphs, `torch.compile`, less Python per step |
+| Long `cudaMemcpy` / `cudaStreamSynchronize` | Host-device syncs | Avoid `.item()`, `.cpu()` and `.tolist()` in the hot loop; use pinned memory with `non_blocking=True` |
+| CPU busy in `prepare` before the first kernel | Python bookkeeping | Precompute metadata, vectorize, move to C++ (vLLM does) |
+
+<Lab id="gpu-programming-profiling-profile" title="Profile tinyserve: find where the time goes" level="intermediate" time="60 min" env="laptop CPU or Apple Silicon for steps 1–3; NVIDIA GPU (Colab T4) for step 4">
+
+<Step n={1} title="Wall-clock breakdown of one decode step">
+
+```bash
+cd tinyserve
+python -m tinyserve.profiling --device cpu --batch 1 --bandwidth-gbs 120
+python -m tinyserve.profiling --device cpu --batch 8
+python -m tinyserve.profiling --device mps --batch 1 --bandwidth-gbs 120   # Apple Silicon
+```
+
+Pass your machine's memory bandwidth (M-series: ~100–120 GB/s for base chips, 270–550 for Pro/Max; T4: 320) to get the roofline floor printed.
+
+</Step>
+
+<Step n={2} title="Op table and trace">
+
+```bash
+python -m tinyserve.profiling --device cpu --batch 1 --mode torch --decode-steps 16 --trace decode.json
+python -m tinyserve.profiling --device cpu --batch 1 --mode torch --decode-steps 16 --fuse-projections
+```
+
+Open `decode.json` at [ui.perfetto.dev](https://ui.perfetto.dev). Find one `forward` range and zoom in: count the layers and look at how long each op takes.
+
+</Step>
+
+<Step n={3} title="Explain the gap to the roofline">
+
+You have three numbers: measured step time, the roofline floor, and ops per step. Write two sentences explaining where the difference goes.
+
+</Step>
+
+<Step n={4} title="Nsight Systems on a GPU">
+
+```bash
+# Colab: Nsight Systems may need installing; check `nsys --version` first.
+nsys profile -t cuda,nvtx,osrt -o tinyserve_decode \
+  python -m tinyserve.profiling --device cuda --batch 1 --mode nvtx --decode-steps 32
+nsys stats tinyserve_decode.nsys-rep | head -60     # text summary if you have no GUI
+```
+
+Open the `.nsys-rep` in the Nsight Systems GUI on your laptop (it's free). Find the gaps between kernels inside one `forward` range.
+
+</Step>
+
+<NoGpu title="Steps 1–3 run on any laptop. For step 4, read the timeline instead">
+
+Steps 1–3 are CPU/MPS-friendly. That's where our numbers below come from. `py-spy record -o profile.svg -- python -m tinyserve.profiling --device cpu` adds a flame graph of the Python side. For step 4, the CPU trace in Perfetto shows the same kind of picture: the gaps between ops on the CPU timeline are the Python and dispatch overhead you'd see as idle GPU on a real timeline.
+
+</NoGpu>
+
+<Hint>
+
+On the GPU (MPS/CUDA), check how big `prepare` is. Building `AttnMeta` creates several small tensors on the CPU and copies them to the device every step. On MPS that showed up as a visible share of the step for us.
+
+</Hint>
+
+<Solution>
+
+Our numbers (Apple M4, SmolLM2-135M, decode at batch 1, 128-token prompts, other jobs running on the machine, so expect ±15%):
+
+| | CPU fp32 | MPS fp16 |
+|---|---|---|
+| Step time (median) | 12.3–14.0 ms | 12–22 ms (35–50 ms while other heavy jobs ran) |
+| Of which `forward` | 99% | ~80% |
+| `prepare` (Python + host-to-device metadata) | 0.06 ms | ~3 ms (14%) |
+| Weights read / roofline floor at 120 GB/s | 538 MB / 4.5 ms | 269 MB / 2.2 ms |
+| Matmuls per step | 211 (121 with `--fuse-projections`) | same |
+| `--fuse-projections` effect | ~2% faster | within noise |
+| Batch 8, total throughput | ~130 tok/s | ~270–290 tok/s |
+
+The explanation: the step is ~2.7× the floor on CPU and 5–8× on MPS, and almost none of the gap is scheduling or sampling. It's inside `forward`, spread over ~1,400 small ops per step. On the CPU, small GEMMs don't reach peak bandwidth and every op pays dispatch overhead. On MPS, every op is also a GPU command, and the per-step metadata copies add more. Batch 8 barely costs more per step than batch 1 on MPS, which is the signature of an **overhead-bound** step. On an NVIDIA GPU, Nsight would show this as kernels a few microseconds long with larger gaps between them.
+
+</Solution>
+
+</Lab>
+
+## CUDA graphs: launch the whole step at once
+
+A **CUDA graph** records a sequence of kernel launches once, then replays all of them with a single CPU call. The GPU runs kernel after kernel with no CPU in between, so the gaps disappear.
+
+The catch is that a graph replays **exactly** what it recorded: the same kernels, the same shapes, the same memory addresses. So tinyserve's `cudagraph.DecodeGraphRunner` follows the same rules vLLM does:
+
+1. **Static buffers.** Inputs (token ids, positions, slot indices, mask) live in tensors allocated once. Each step **copies** new values into them, then replays.
+2. **Shape buckets.** The context length changes every step, so we round it up to a multiple of 256 and pad the gather table with slot 0 under a `False` mask. There's one graph per (batch size, context bucket), captured lazily the first time it's needed. (vLLM also pads the batch to a few bucket sizes and points padding rows at a dummy slot.)
+3. **Decode only.** Prefill has variable shapes and is compute-bound anyway, so it runs eagerly.
+4. **Same math.** The runner calls the same `model.forward`, just with static inputs. You can run its static-buffer path *without* capture on a CPU, and the test suite does: `test_static_decode_path_matches` checks it against Hugging Face token for token.
+
+```python
+# the heart of DecodeGraphRunner._capture
+s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s):
+    for _ in range(2):
+        self._forward(bufs)            # warm up: cuBLAS picks algorithms, workspaces get allocated
+torch.cuda.current_stream().wait_stream(s)
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g, pool=self.pool):
+    out = self._forward(bufs)          # recorded, not executed
+...
+self._fill(bufs, tokens, positions, ...)   # every step: copy new inputs in
+g.replay()                                 # one launch for ~1,400 kernels
+return out.clone()                         # the output buffer is reused by the next replay
+```
+
+**`torch.compile`** is the other route. `torch.compile(model, mode="reduce-overhead")` fuses elementwise ops into generated Triton kernels *and* uses CUDA graphs. vLLM compiles its model with `torch.compile` and captures CUDA graphs by default, and that's a big part of why it decodes so much faster than tinyserve.
+
+<Lab id="gpu-programming-profiling-graphs" title="CUDA graphs for tinyserve decode" level="advanced" time="60 min" env="NVIDIA GPU: Colab/Kaggle T4 (free) is enough">
+
+<NoGpu title="Understand the mechanism on CPU, borrow the GPU numbers">
+
+CUDA graphs need CUDA. Without it:
+
+1. Run `pytest tests/test_kernels.py -k static_decode -v`. It drives the exact static-buffer, bucketed code path on your CPU and checks the output against Hugging Face.
+2. In `tests/test_kernels.py`, change `k_bucket=16` to `k_bucket=1`, then to `4096`. Re-run and look at `len(runner.entries)`. That's how many graphs you'd capture. What does each choice cost in capture time and memory?
+3. Read the solution's expected effects. Then, in a free Kaggle/Colab session, run steps 2–3 to replace our expectations with your own measurements.
+
+</NoGpu>
+
+<Step n={1} title="Correctness on the GPU">
+
+```bash
+cd tinyserve
+pip install -e ".[dev]"
+pytest tests/test_kernels.py -v       # includes test_cuda_graph_decode_matches_eager on CUDA
+```
+
+</Step>
+
+<Step n={2} title="Decode-step time, eager vs graphs, batch 1 and 8">
+
+```bash
+for b in 1 8; do
+  python -m tinyserve.profiling --device cuda --batch $b --bandwidth-gbs 320
+  python -m tinyserve.profiling --device cuda --batch $b --bandwidth-gbs 320 --cuda-graphs
+  python -m tinyserve.profiling --device cuda --batch $b --bandwidth-gbs 320 --cuda-graphs --use-triton-kernels --fuse-projections
+done
+```
+
+</Step>
+
+<Step n={3} title="End to end: ITL under load">
+
+```bash
+python -m tinyserve.server --device cuda --port 8000 &                 # eager
+python -m tinyserve.bench --base-url http://localhost:8000/v1 --model HuggingFaceTB/SmolLM2-135M-Instruct \
+  --num-prompts 64 --concurrency 1 --output-len 128
+# restart with --cuda-graphs (and then all three flags), and repeat at --concurrency 1 and 8
+```
+
+</Step>
+
+<Hint>
+
+If the first requests are slow with `--cuda-graphs`, that's capture: each new (batch size, context bucket) gets recorded once. Warm the server up with a few requests before measuring. If you change `max_num_seqs`, the number of possible graphs changes too.
+
+</Hint>
+
+<Solution>
+
+Expected on a **T4** with SmolLM2-135M in fp16 (not measured by us):
+
+- **Eager, batch 1:** far above the 0.84 ms floor, typically **10–25 ms per step**. Nsight shows short kernels separated by gaps.
+- **CUDA graphs, batch 1:** a **several-fold** drop in step time and ITL, because the per-kernel CPU cost disappears. What remains is the actual kernel time plus the per-step Python (`schedule`, `prepare`, `sample`), which now becomes the biggest slice. That's the next thing vLLM optimizes (the scheduler runs in C++, with async output processing).
+- **Batch 8:** a smaller relative gain, because each kernel does more work and the gaps matter less.
+- **Triton + GEMM fusion on top:** a smaller further gain, since there are fewer kernels inside the graph.
+- vLLM on the same T4 will still be faster, thanks to fused attention kernels (FlashAttention/FlashInfer), `torch.compile`'d layers, and a C++ scheduler. You can now name each of those reasons and point to it in a profile.
+
+</Solution>
+
+</Lab>
+
+<Project stage="09" title="Checkpoint: a faster tinyserve, with proof">
+
+What your tinyserve should have now:
+
+- `tinyserve/profiling.py`: `prof_range` around `schedule` / `prepare` / `forward` / `sample`, and a CLI with `--mode timing|torch|nvtx`.
+- `tinyserve/kernels/`: a PyTorch reference, Triton kernels for RMSNorm and SiLU×mul, `fuse_projections`, and `cuda/` with the C examples.
+- `tinyserve/cudagraph.py`: `DecodeGraphRunner` with static buffers and context buckets.
+- Server flags `--fuse-projections`, `--use-triton-kernels` and `--cuda-graphs`, each opt-in and each covered by a test that keeps greedy output identical to Hugging Face.
+
+**Add to `RESULTS.md`:**
+- A table of decode-step time at batch 1 and 8 for eager, fused, graphs, and all of them together, next to the roofline floor.
+- One profiler screenshot or trace per configuration.
+- **Your ranking of the remaining gap to vLLM**, now with evidence.
+
+Tag it: `git tag stage-09-kernels-graphs`.
+
+</Project>
+
+<Curiosity>
+
+- Time `torch.compile(engine.model, mode="reduce-overhead")` instead of your own graph runner. How long does compilation take? Does it handle the changing context length, or does it recompile? (Look for recompilation warnings.)
+- Our graph runner pads context length to a multiple of 256, so attention reads up to 255 padding slots per sequence. At what context length does that waste stop mattering? Can you measure it?
+- Write a Triton kernel that fuses the **residual add with the next RMSNorm** (`h = h + attn_out; x = rmsnorm(h)`). Most engines do. How many launches per layer does it save?
+- Run `ncu --set full` on your RMSNorm kernel at T=1 and at T=4096. What does Nsight Compute say the bottleneck is in each case?
+- `prepare` builds `AttnMeta` on the CPU every step. What would it take to build it on the GPU, or to update it incrementally?
+
+</Curiosity>
+
+<Notebook id="gpu-programming-profiling-notes" prompt="Your vector_add GB/s, matmul GFLOP/s table, tinyserve step breakdown (eager vs fused vs graphs) and your explanation of the gap to the roofline:" />
+
+<Quiz
+  id="gpu-programming-profiling"
+  questions={[
+    {
+      q: "Two naive matmul kernels do identical arithmetic, but one maps threadIdx.x to columns of C and the other to rows. Why can one be several times faster?",
+      options: ["Columns are cached and rows aren't", "Neighbouring threads in a warp read neighbouring addresses (coalesced), so each warp needs far fewer memory transactions", "The faster one uses tensor cores", "Row-major matrices can't be read by GPUs"],
+      answer: 1,
+      explain: "Memory requests are issued per warp. 32 contiguous floats = 4 sectors; 32 strided floats = 32 sectors."
+    },
+    {
+      q: "Why does fusing RMSNorm into one kernel help, even though it does the same FLOPs?",
+      options: ["Triton is a faster language", "RMSNorm is memory-bound: fusion keeps intermediates in registers, cutting HBM traffic from ~10 passes to 2 and launches from ~6 to 1", "It enables tensor cores", "It reduces numerical error"],
+      answer: 1,
+      explain: "For memory-bound ops, bytes moved and launches are the cost. FLOPs are almost free."
+    },
+    {
+      q: "tinyserve decodes SmolLM2-135M at batch 1 in ~12 ms on an M4 whose memory floor is ~2–4.5 ms, and batch 8 costs barely more per step. What does that point to?",
+      options: ["Memory-bandwidth bound", "Compute bound", "Per-op overhead (Python, dispatch, kernel launches) dominates the step", "The KV cache is too small"],
+      answer: 2,
+      explain: "If the step were bandwidth-bound it would sit near the floor; if overhead-bound, adding work per op (batching) is almost free. That's what we see."
+    },
+    {
+      q: "Which is NOT a requirement for replaying a CUDA graph?",
+      options: ["Inputs in the same memory addresses (static buffers)", "The same tensor shapes", "The same kernel sequence", "The same input values"],
+      answer: 3,
+      explain: "You copy new values into the static buffers before each replay. Addresses, shapes and kernels must match the recording."
+    },
+    {
+      q: "On an Nsight Systems timeline you see thousands of 3-microsecond kernels separated by 8-microsecond gaps. Best next step?",
+      options: ["Buy a GPU with more HBM bandwidth", "Reduce launches and CPU work per step: fuse ops, use CUDA graphs or torch.compile", "Increase the KV cache block size", "Switch from FP16 to FP32"],
+      answer: 1,
+      explain: "The GPU is idle most of the time waiting on the CPU. Faster hardware wouldn't change the gaps."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "CUDA C++ Programming Guide (NVIDIA)", url: "https://docs.nvidia.com/cuda/cuda-c-programming-guide/", type: "docs", note: "The programming model, memory hierarchy and performance guidelines. Read the 'Performance Guidelines' chapter after this module." },
+    { title: "How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance (Simon Boehm)", url: "https://siboehm.com/articles/22/CUDA-MMM", type: "blog", note: "Takes the three kernels from this lab ten steps further, with Nsight Compute evidence at each step." },
+    { title: "Triton tutorials", url: "https://triton-lang.org/main/getting-started/tutorials/index.html", type: "docs", note: "Vector add, fused softmax, layer norm, matmul. Do the fused softmax one next." },
+    { title: "Making Deep Learning Go Brrrr From First Principles (Horace He)", url: "https://horace.io/brrr_intro.html", type: "blog", note: "Compute-bound vs memory-bound vs overhead-bound, the mental model behind this whole module." },
+    { title: "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness", url: "https://arxiv.org/abs/2205.14135", type: "paper", note: "Fusion and tiling applied to attention. The most influential kernel of the LLM era." },
+    { title: "Nsight Systems documentation", url: "https://docs.nvidia.com/nsight-systems/UserGuide/index.html", type: "docs", note: "CLI flags, NVTX, reading the timeline." },
+    { title: "GPU MODE lectures", url: "https://github.com/gpu-mode/lectures", type: "repo", note: "Community lectures on CUDA, Triton, profiling and more, with code." }
+  ]}
+/>

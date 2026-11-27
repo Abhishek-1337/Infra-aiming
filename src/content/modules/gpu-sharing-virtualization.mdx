@@ -1,0 +1,506 @@
+## The problem: one GPU, many tenants
+
+A GPU costs a few dollars an hour, and most workloads don't use all of it. A 0.5B model uses 2 GB of an 80 GB H100, a notebook sits idle 90% of the time, and a nightly batch job runs for an hour. So everyone eventually asks: **can we put several workloads on one GPU?**
+
+You can. There are five ways to do it, and each trades **utilization** against **isolation** differently. Isolation comes in three kinds, and you should always ask about all three:
+
+| Kind of isolation | The question | What happens without it |
+|---|---|---|
+| **Memory** | Can tenant B take memory tenant A needs? | A gets `CUDA out of memory` at 3 a.m. because B loaded a bigger model |
+| **Fault** | If B crashes the GPU, does A die too? | One buggy kernel takes down every tenant on the card |
+| **Performance** | Does B's load change A's latency? | A's p95 TTFT doubles whenever B runs a batch job (the "noisy neighbour") |
+
+This module starts at the bottom (how a GPU reaches a process at all), then compares the sharing modes, and then **measures** a noisy neighbour on your own tinyserve.
+
+## How a GPU reaches a process
+
+### On bare metal
+
+```text
+your process (PyTorch, vLLM, tinyserve)
+   │  CUDA runtime (libcudart) → CUDA driver API (libcuda.so)
+   ▼
+/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm   ← device files (character devices, major 195 + uvm)
+   │  ioctl()
+   ▼
+nvidia.ko kernel driver  →  PCIe  →  GPU
+```
+
+The kernel driver owns the hardware. Every CUDA process opens the device files and talks to the **same** driver. Each process gets its own **CUDA context**: its own GPU virtual address space and its own share of time.
+
+### In a container
+
+A container is **just a process with namespaces and cgroups**. There is no second kernel, so there is no second driver. To give a container a GPU, the runtime has to:
+
+1. **Expose the device files** (`/dev/nvidia*`) inside the container's mount namespace.
+2. **Allow them in the cgroup device rules.** By default, cgroups block access to devices the container wasn't given. With cgroup v2 this is an eBPF program attached to the cgroup.
+3. **Inject the user-space driver libraries** (`libcuda.so`, `nvidia-smi`) that match the **host's** kernel driver version.
+
+The NVIDIA Container Toolkit does all three, through a runtime hook or, more and more, through **CDI** (the Container Device Interface): a YAML spec that lists the device nodes, mounts and environment variables for a device. Runtimes like Docker (25+), Podman and containerd read it.
+
+```bash
+# Generate and inspect the CDI spec on a GPU host
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+nvidia-ctk cdi list                       # e.g. nvidia.com/gpu=0, nvidia.com/gpu=all
+docker run --rm --device nvidia.com/gpu=all ubuntu nvidia-smi   # CDI-style request
+```
+
+<KeyIdea>
+Containers share the host's kernel driver. That makes them cheap and fast (no virtualization overhead at all), but it also means **a container is never more isolated from the GPU than the driver lets it be.**
+</KeyIdea>
+
+### In a virtual machine
+
+A VM has its **own** kernel and therefore needs its **own** driver. There are three ways to give it a GPU:
+
+- **PCIe passthrough (VFIO).** The host hands the whole PCIe device to the VM. The **IOMMU** remaps the device's DMA so it can only reach the VM's memory. The guest loads the normal NVIDIA driver and sees a real GPU at near-native speed. One GPU, one VM. **This is what your cloud GPU instance is**: an H100 "VM" on AWS, GCP or Azure is a passthrough GPU.
+- **NVIDIA vGPU.** A host driver (licensed NVIDIA AI Enterprise / vGPU software) splits a GPU into virtual GPUs with fixed framebuffer sizes. These are presented as mediated devices or, on newer GPUs, **SR-IOV virtual functions**. vGPUs are time-sliced, or on A100/H100 can be backed by MIG slices. It's common in VDI and enterprise private clouds.
+- **SR-IOV.** A PCIe standard where one physical function exposes several virtual functions, each assignable to a VM. Several recent datacenter GPUs use it under the hood of their virtualization stack (AMD MI-series offers SR-IOV-based partitioning too).
+
+**Confidential computing** goes one step further. On H100 and newer, a GPU in CC mode works with a confidential VM (Intel TDX or AMD SEV-SNP) so that data crossing PCIe is encrypted and the host or hypervisor can't read the model or the prompts. The cost is mostly extra copies (bounce buffers) on host↔GPU transfers, so it matters most for transfer-heavy workloads.
+
+<Curiosity title="Curiosity corner: where are you, really?">
+
+- On any cloud GPU instance, run `systemd-detect-virt` and `cat /sys/class/dmi/id/product_name`. You're in a VM. Now run `lspci -nnk | grep -A3 -i nvidia`. The GPU looks completely real. That's passthrough.
+- Docker Desktop on a Mac runs containers inside a small Linux VM. Run `docker run --rm alpine uname -a` and compare it with `uname -a` on the Mac. Whose kernel is that?
+- A container sees `nvidia-smi` report the **host's** driver version, even if the image was built with a different CUDA version. Which of the two must be newer for things to work? (Module 01 has the answer.)
+
+</Curiosity>
+
+## The sharing modes
+
+| Mode | How it shares | Memory isolation | Fault isolation | Performance isolation | Hardware | Kubernetes |
+|---|---|---|---|---|---|---|
+| **Time-slicing** (default) | Contexts take turns on the whole GPU | None: anyone can allocate everything | Process-level. A GPU-level fault or reset hits everyone | None. Turns are interleaved, latency jitter | Any NVIDIA GPU | Device plugin `sharing.timeSlicing` with `replicas: N` |
+| **MPS** (Multi-Process Service) | One server process runs many clients' kernels **concurrently** | Separate address spaces (Volta+), optional per-client memory limit | Weak. A fatal fault can take down the MPS server and all its clients | Partial. Cap SMs with `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`. Bandwidth and L2 are still shared | Volta+ for the full feature set | Device plugin `sharing.mps` (newer plugin versions) |
+| **MIG** (Multi-Instance GPU) | Hardware partitions with their own SMs, L2 slices, memory controllers and memory | **Hardware** | **Hardware**: faults stay inside the instance | **Strong**: dedicated compute *and* bandwidth | A100, A30, H100, H200, B200 (datacenter only) | `nvidia.com/mig-1g.10gb`-style resources, strategy `single` or `mixed` |
+| **vGPU** | Hypervisor-level virtual GPUs, time-sliced or MIG-backed | Per-VM framebuffer | VM-level | Depends on backing (time-sliced or MIG) | Datacenter GPUs + license | KubeVirt, or the VM platform |
+| **Passthrough** | Whole GPU per VM | Full | Full | Full | Any GPU + IOMMU | KubeVirt, or the cloud itself |
+
+The Kubernetes configuration for time-slicing and MIG (the ConfigMap with `replicas`, and the `single` vs `mixed` MIG strategy) is in [module 13](/learn/kubernetes-gpus). This module is about what actually happens on the GPU when you turn those knobs.
+
+### Time-slicing, precisely
+
+When two processes have work queued, the GPU switches contexts. Each one gets the **whole GPU** for a time slice, then is preempted. Throughput is roughly shared, but **every individual kernel can be delayed by the other tenant's slice**. For decode, where each step is a few milliseconds, those waits show up directly as inter-token latency. There's also no memory protection: vLLM pre-allocates `--gpu-memory-utilization` × total memory at startup, so two vLLM pods with the default 0.9 on one time-sliced GPU means the second one fails to start.
+
+### MPS, precisely
+
+Normally kernels from different processes **never run at the same time**. MPS funnels all clients through one server context, so a small kernel from tenant A can run on idle SMs while tenant B's kernel runs on the rest. That's great for many small workloads, like inference servers with small batches. You can cap each client's share of SMs (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=30`) and its pinned memory (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`). What MPS **can't** partition is memory bandwidth and L2 cache, and decode is bandwidth-bound (module 02). A heavy tenant still slows the light one, just less than with time-slicing.
+
+### MIG, precisely
+
+MIG cuts the GPU into **slices of 1/7th of the compute** and roughly 1/8th of the memory. You combine slices into GPU instances using fixed profiles:
+
+| Profile (A100 40GB) | Profile (H100 80GB) | Compute slices | Max count |
+|---|---|---|---|
+| `1g.5gb` | `1g.10gb` | 1/7 | 7 |
+| `2g.10gb` | `2g.20gb` | 2/7 | 3 |
+| `3g.20gb` | `3g.40gb` | 3/7 | 2 |
+| `4g.20gb` | `4g.40gb` | 4/7 | 1 |
+| `7g.40gb` | `7g.80gb` | 7/7 | 1 |
+
+Each instance has its own memory **and** its own memory controllers, so tenant B's bandwidth hogging can't touch tenant A. The trade-off: a 3g instance is permanently 3/7 of a GPU, even when the rest of the card is idle. **MIG buys predictability with peak speed.**
+
+## Predict first: a toy interference model
+
+Before measuring, build intuition. Here tenant A is a latency-sensitive decode loop: every 30 ms it needs a 6 ms step of full-GPU work. Tenant B is a batch job that always has work queued. The model is deliberately simple. Time-slicing makes A wait for B's slices; MPS runs both at once but A only gets part of the SMs and bandwidth; MIG gives A a fixed fraction of the GPU no matter what B does.
+
+**Predict before you run it:** which mode gives A the best *median* step time when B is busy? Which gives the best *p99*? Which is best when B is idle?
+
+<PyRunner
+  title="Python · noisy neighbour under time-slicing, MPS and MIG"
+  code={`
+import random
+random.seed(0)
+
+A_WORK = 6.0        # ms of full-GPU time per decode step for tenant A
+SLICE = 4.0         # ms time slice when two contexts compete (illustrative)
+SWITCH = 0.5        # ms context-switch cost each time the GPU changes owner
+MPS_SHARE = (0.45, 0.85)  # A's effective share under MPS: small decode kernels overlap with B's,
+                          # but bandwidth and L2 are shared, so it varies with what B is doing
+MIG_FRACTION = 3 / 7      # A's MIG instance, e.g. 3g of 7g
+N = 2000
+
+def pct(xs, p):
+    xs = sorted(xs)
+    return xs[int(round((len(xs) - 1) * p / 100))]
+
+def time_slicing(b_busy):
+    out = []
+    for _ in range(N):
+        if not b_busy:
+            out.append(A_WORK)
+            continue
+        t = random.uniform(0, SLICE)        # wait for B's current slice to end
+        remaining = A_WORK
+        while remaining > 0:
+            run = min(SLICE, remaining)
+            t += run
+            remaining -= run
+            if remaining > 0:
+                t += SWITCH + SLICE + SWITCH   # B gets the GPU back, then A again
+        out.append(t + SWITCH)
+    return out
+
+def mps(b_busy):
+    out = []
+    for _ in range(N):
+        share = random.uniform(*MPS_SHARE) if b_busy else 1.0
+        out.append(A_WORK / share)
+    return out
+
+def mig(b_busy):
+    return [A_WORK / MIG_FRACTION for _ in range(N)]   # B is irrelevant
+
+print(f"{'mode':<14}{'B':<6}{'p50 ms':>8}{'p95 ms':>8}{'p99 ms':>8}")
+for name, fn in [("time-slicing", time_slicing), ("MPS", mps), ("MIG 3g", mig)]:
+    for busy in (False, True):
+        xs = fn(busy)
+        print(f"{name:<14}{'busy' if busy else 'idle':<6}{pct(xs,50):>8.1f}{pct(xs,95):>8.1f}{pct(xs,99):>8.1f}")
+`}
+/>
+
+Things to try: set `SLICE = 1.0` and then `SLICE = 8.0`, and set `SWITCH = 0`. Make MIG a `1g` slice (`1 / 7`). Set `MPS_SHARE` to `(0.25, 0.5)` to model a much heavier neighbour, then to `(0.7, 0.85)`, which is roughly what capping B with `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` buys A. When does MIG stop being worth its slower median?
+
+The [capacity simulator](/playground#capacity) from module 15 is the other half of this story. A tenant whose per-request time gets 1.5× longer also has less headroom before its queue explodes.
+
+## Lab 1: measure a noisy neighbour
+
+<Lab id="gpu-sharing-virtualization-noisy-neighbour" title="Two tenants on one GPU: time-slicing vs MPS" level="intermediate" time="60–90 min" env="1 NVIDIA GPU (T4 / L4 / A10G / 4090 is plenty) with root access, tinyserve or vLLM">
+
+<NoGpu title="Same experiment with CPU cores instead of SMs">
+
+Interference is a property of *any* shared resource. Do the identical measurement with two CPU containers, using cgroups the way MIG and MPS use the GPU:
+
+```bash
+# build an image from your tinyserve repo (module 13 has a proper Dockerfile):
+#   FROM python:3.12-slim / COPY . /app / RUN pip install -e /app
+docker build -t tinyserve:dev .
+
+run() {  # name, port, extra docker flags...
+  name=$1; port=$2; shift 2
+  docker run -d --name $name -p $port:8000 "$@" -e OMP_NUM_THREADS=2 tinyserve:dev \
+    python -m tinyserve.server --model HuggingFaceTB/SmolLM2-135M-Instruct \
+      --host 0.0.0.0 --port 8000 --device cpu
+}
+# Scenario 1, "time-slicing": both share the same 4 cores
+run tenant-a 8001 --cpuset-cpus 0-3
+run tenant-b 8002 --cpuset-cpus 0-3
+# Scenario 2, "MIG": each pinned to its own cores (docker rm -f both, then:)
+run tenant-a 8001 --cpuset-cpus 0-1
+run tenant-b 8002 --cpuset-cpus 2-3
+# Scenario 3, "MPS with a cap": shared cores, but B limited by CFS quota
+run tenant-a 8001 --cpuset-cpus 0-3
+run tenant-b 8002 --cpuset-cpus 0-3 --cpus 1
+```
+
+Then follow steps 3–5 below against ports 8001 and 8002, with lower concurrency (B: 8, A: 1). On Docker Desktop, `--cpuset-cpus` refers to the VM's CPUs. Give the VM at least 4 in its settings. Also try leaving `OMP_NUM_THREADS` unset: PyTorch starts one thread per visible core in **both** containers, they oversubscribe the CPU, and the latency gets dramatically worse. That's a real-world noisy-neighbour bug.
+
+</NoGpu>
+
+<Step n={1} title="See how the GPU reaches your processes">
+
+```bash
+ls -l /dev/nvidia*                                  # device files, major number 195
+cat /proc/driver/nvidia/version                     # the one kernel driver everyone shares
+docker run --rm --gpus all ubuntu ls -l /dev | grep nvidia   # same files, inside a container
+nvidia-smi --query-gpu=name,memory.total,compute_mode --format=csv
+```
+
+`compute_mode` should be `Default`, which means several processes may share the GPU (time-slicing).
+
+</Step>
+
+<Step n={2} title="Start two tenants on the same GPU">
+
+Each needs a memory budget, or the first one takes everything.
+
+```bash
+# tinyserve: cap KV memory with --num-kv-blocks (pick numbers that fit half the GPU)
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8001 --num-kv-blocks 2000 &
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8002 --num-kv-blocks 2000 &
+
+# or vLLM: split memory explicitly (add --dtype half on a T4)
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8001 --gpu-memory-utilization 0.42 &
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8002 --gpu-memory-utilization 0.42 &
+
+nvidia-smi --query-compute-apps=pid,used_memory --format=csv   # both processes, one GPU
+```
+
+</Step>
+
+<Step n={3} title="Baseline: tenant A alone">
+
+Tenant A is the "interactive user": low concurrency, short outputs.
+
+```bash
+python -m tinyserve.bench --base-url http://localhost:8001/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+  --num-prompts 100 --concurrency 2 --input-len 256 --output-len 64 --json a-alone.json
+```
+
+Record the p50 and p95 for TTFT and ITL.
+
+</Step>
+
+<Step n={4} title="Add the noisy neighbour (time-slicing)">
+
+In a second terminal, start tenant B's batch load and **keep it running**, with high concurrency and long outputs:
+
+```bash
+python -m tinyserve.bench --base-url http://localhost:8002/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+  --num-prompts 2000 --concurrency 64 --input-len 1024 --output-len 512 --json b-load.json
+```
+
+While B runs, repeat step 3 for A, saving to `a-timeslice.json`. Watch `nvidia-smi dmon -s u` in a third terminal.
+
+</Step>
+
+<Step n={5} title="Switch to MPS and repeat">
+
+Stop both servers. Start the MPS control daemon **before** the servers, then restart them:
+
+```bash
+sudo nvidia-smi -i 0 -c EXCLUSIVE_PROCESS     # recommended with MPS: only the MPS server owns the GPU
+sudo nvidia-cuda-mps-control -d               # start the daemon
+# restart both servers as in step 2 (same user as the daemon), then repeat steps 3–4 → a-mps.json
+nvidia-smi                                    # you should see an "nvidia-cuda-mps-server" process
+```
+
+Then cap the neighbour: restart **only tenant B** with `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=30` in its environment and measure again (`a-mps-capped.json`).
+
+When you're done:
+
+```bash
+echo quit | sudo nvidia-cuda-mps-control
+sudo nvidia-smi -i 0 -c DEFAULT
+```
+
+</Step>
+
+<Hint>
+
+- If the second server dies at startup with an out-of-memory error, the first one grabbed too much memory. Lower `--gpu-memory-utilization` or `--num-kv-blocks`.
+- If clients hang after you start MPS, the server processes were probably started as a different user than the daemon, or were started before it. Restart them after the daemon is up.
+- On Colab or Kaggle, steps 1–4 work (two background processes). MPS usually needs control over the host that notebook containers don't give you. Treat step 5 as a read-along there.
+
+</Hint>
+
+<Solution>
+
+A typical shape (exact numbers depend heavily on the GPU and model):
+
+| Run | TTFT p95 | ITL p95 | What happened |
+|---|---|---|---|
+| A alone | 1× | 1× | Baseline |
+| A + B, time-slicing | 2–5× | 2–4× | A's short decode steps wait behind B's slices. Spiky ITL |
+| A + B, MPS | 1.5–2.5× | 1.3–2× | Kernels overlap, but bandwidth and L2 are shared |
+| A + B, MPS, B capped at 30% | 1.2–1.8× | 1.2–1.5× | Better for A. B's throughput drops |
+
+The lesson: **sharing works for throughput, but costs tail latency**, and the only mode that gets A close to "alone" is hardware partitioning (MIG, lab 2) or a separate GPU. B's total throughput (in `b-load.json`) often barely changes between modes, which is why "average GPU utilization went up" can hide a worse user experience.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 14" title="Make tinyserve a good neighbour">
+
+tinyserve was written assuming it owns the device. Before you co-locate two copies, make it safe to share:
+
+1. **Respect a memory budget.** If the KV cache is sized from *free* memory, two instances that start at the same time race each other. Add a `--gpu-memory-fraction` flag that sizes the KV pool the way vLLM's `--gpu-memory-utilization` does:
+
+   ```text
+   kv_bytes = fraction × total_device_memory − weight_bytes − activation_reserve
+   ```
+
+   The reference version is `kv_budget_gb()` in `tinyserve/server.py`. On CPU it treats physical RAM as "device memory"; on Apple Silicon it uses `torch.mps.recommended_max_memory()`.
+2. **Fail loudly and early.** If the budget can't hold the weights plus activations, exit at startup with a clear message, not with a CUDA OOM on the first request. Try `--gpu-memory-fraction 0.000001` to see the reference's message.
+3. **Report it.** `/health` already returns `kv_cache_bytes`, and `/metrics` exposes `tinyserve:kv_cache_usage_perc` (module 15).
+4. **Re-run lab 1** with two instances at `--gpu-memory-fraction 0.45` each, instead of hand-picked `--num-kv-blocks`. Then start a third at 0.45. Did it fail the way you designed it to?
+
+```bash
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8001 --gpu-memory-fraction 0.45 &
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8002 --gpu-memory-fraction 0.45 &
+curl -s localhost:8001/health   # kv_cache_bytes: how big a pool did each one get?
+```
+
+**Stretch:** the fraction is only a promise. Nothing stops a buggy instance from allocating more. On CUDA, also call `torch.cuda.set_per_process_memory_fraction(fraction)` at startup so PyTorch's allocator enforces it, then try to break it. MIG is the hardware version of the same promise.
+
+Write the before/after table in your `RESULTS.md`.
+
+</Project>
+
+## Lab 2: hardware partitioning and passthrough
+
+<Lab id="gpu-sharing-virtualization-mig-passthrough" title="MIG partitions, and a GPU's path into a VM" level="advanced" time="60 min" env="Part A: an A100/H100 you have root on (a short rented session). Part B: any Linux machine; a GPU is optional">
+
+<NoGpu title="No A100/H100? Read along, then inspect your own machine">
+
+MIG only exists on datacenter GPUs (A100, A30, H100, H200, B200), and many GPU marketplaces don't let you toggle MIG mode. Hyperscaler VMs with a full A100/H100 usually do. Check your provider's docs before renting. Without one:
+
+- Read Part A with the expected outputs below. Then redo the PyRunner above with `MIG_FRACTION = 1/7` and `3/7`: that's exactly the trade-off you'd measure.
+- Do Part B on **any** Linux machine or VM. Without a GPU, look at another device: a NIC or an NVMe drive goes through the same IOMMU and driver-binding machinery. On a Mac, Docker Desktop is itself a Linux VM: `docker run --rm --privileged alpine sh -c "apk add -q pciutils && lspci"` lists its **virtual** (virtio) devices. That's the guest side of virtualization.
+
+</NoGpu>
+
+**Part A: MIG**
+
+<Step n={1} title="Enable MIG mode">
+
+```bash
+sudo nvidia-smi -i 0 -mig 1        # no processes may be using the GPU
+nvidia-smi -i 0 --query-gpu=mig.mode.current,mig.mode.pending --format=csv
+```
+
+If `pending` is `Enabled` but `current` isn't, the GPU needs a reset (`sudo nvidia-smi -i 0 -r`) or, on some VMs, a reboot.
+
+</Step>
+
+<Step n={2} title="List profiles and create instances">
+
+```bash
+sudo nvidia-smi mig -lgip          # GPU instance profiles with their IDs and free counts
+# Example: one 3g + two 2g instances. Profile IDs differ by GPU model, so read them from -lgip
+sudo nvidia-smi mig -cgi 3g.40gb,2g.20gb,2g.20gb -C   # -C also creates the compute instances
+nvidia-smi -L                      # GPU 0 plus "MIG 3g.40gb Device 0: (UUID: MIG-...)" lines
+```
+
+`-cgi` accepts profile names or numeric IDs on recent drivers. If names are rejected, use the IDs from `-lgip`, and check `nvidia-smi mig --help` for your version.
+
+</Step>
+
+<Step n={3} title="Repeat the noisy-neighbour test across instances">
+
+```bash
+CUDA_VISIBLE_DEVICES=MIG-<uuid-of-3g> python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8001 &
+CUDA_VISIBLE_DEVICES=MIG-<uuid-of-2g> python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8002 &
+```
+
+Run lab 1's steps 3 and 4 again. Compare A's p95 with and without B's load, and compare A-on-3g-alone with A-on-the-full-GPU-alone from lab 1.
+
+</Step>
+
+<Step n={4} title="Clean up">
+
+```bash
+sudo nvidia-smi mig -dci && sudo nvidia-smi mig -dgi   # destroy compute, then GPU instances
+sudo nvidia-smi -i 0 -mig 0
+```
+
+</Step>
+
+**Part B: the path into a VM (read-along, then inspect)**
+
+<Step n={5} title="Check the IOMMU and the groups">
+
+```bash
+dmesg | grep -i -e DMAR -e IOMMU | head      # is the IOMMU on? (Intel: intel_iommu=on on the kernel cmdline)
+for d in /sys/kernel/iommu_groups/*/devices/*; do
+  g=${d#*/iommu_groups/}; g=${g%%/*}
+  printf 'group %s  ' "$g"; lspci -nns "${d##*/}"
+done | sort -V
+lspci -nnk | grep -A3 -i -e vga -e 3d        # which driver currently owns each GPU ("Kernel driver in use")
+```
+
+Everything in an IOMMU group must be passed through together. A GPU usually shares its group with its own HDMI audio function, which is fine. Sharing a group with your NVMe drive is not.
+
+</Step>
+
+<Step n={6} title="What binding to vfio-pci would look like (don't run this on your desktop)">
+
+```bash
+# 1. tell vfio-pci to claim the GPU's vendor:device IDs (from lspci -nn, e.g. 10de:xxxx and its audio function)
+echo "options vfio-pci ids=10de:xxxx,10de:yyyy" | sudo tee /etc/modprobe.d/vfio.conf
+# 2. make sure vfio-pci loads before nvidia, rebuild the initramfs, reboot
+# 3. lspci -nnk now shows "Kernel driver in use: vfio-pci"
+# 4. give the device to a VM, e.g. QEMU: -device vfio-pci,host=0000:01:00.0  (or via libvirt / Proxmox)
+```
+
+</Step>
+
+<Callout type="danger" title="Binding a GPU to vfio-pci takes it away from the host">
+
+If that GPU drives your display, the screen goes dark on reboot, and the host's NVIDIA driver (and `nvidia-smi`) no longer sees it. Only do this on a second GPU or a headless server, with SSH or console access as a fallback.
+
+</Callout>
+
+<Hint>
+
+- No `/sys/kernel/iommu_groups` entries inside a cloud VM is normal. The hypervisor did the passthrough, and the guest usually has no virtual IOMMU of its own.
+- In a cloud GPU VM, `lspci` shows the GPU as a "3D controller" with the real NVIDIA device ID, and `systemd-detect-virt` names the hypervisor (`kvm`, `amazon`, `microsoft`…). That's what passthrough looks like from the inside.
+
+</Hint>
+
+<Solution>
+
+Expected MIG result: A's p95 on the 3g instance is **almost unchanged** when B loads the 2g instance. That's hardware isolation of SMs, L2 and memory bandwidth. A-alone on 3g is noticeably slower than A-alone on the full GPU (often 1.5–2× for decode), because A now only has about 3/7 of the bandwidth. That's the price of predictability.
+
+Expected passthrough result: on bare metal with the IOMMU on, you see numbered groups and the NVIDIA driver bound to the GPU. In a cloud VM you see a real-looking GPU and no groups. The isolation happened one layer down, which is exactly why a cloud "GPU VM" performs like bare metal.
+
+</Solution>
+
+</Lab>
+
+<Notebook id="gpu-sharing-virtualization-notes" prompt="A's p50/p95 TTFT and ITL: alone, time-sliced, MPS, MPS-capped, (MIG). B's throughput in each. Which mode would you sell to a paying customer, and why?" />
+
+## Choosing an isolation model
+
+| Workload | Recommendation | Why |
+|---|---|---|
+| Production LLM serving, steady traffic | **Whole GPU** (or a big MIG slice for small models) | Engines pre-allocate memory and want all the bandwidth. Tail latency is the product |
+| Several small models (embeddings, rerankers, classifiers) | **MIG** slices, or MPS if MIG isn't available | Each gets predictable latency; utilization goes up |
+| Notebooks, dev, CI | **Time-slicing** | Mostly idle; isolation barely matters; any GPU works |
+| Batch jobs alongside latency-sensitive serving | **Separate GPUs**, or MIG with batch on its own instance | Batch is the classic noisy neighbour |
+| Multi-tenant SaaS with *trusted* tenants | MIG per tenant, plus quotas at the gateway (module 16) | Hardware isolation plus fair admission |
+| *Untrusted* tenants (running customer code) | **VM with passthrough** or MIG-backed vGPU, optionally confidential computing | A shared kernel driver is a shared attack surface. Containers alone are not a security boundary for this |
+
+<Callout type="warn" title="Utilization isn't the goal">
+Sharing raises average GPU utilization, the number on the finance dashboard. It can also quietly break latency SLOs, the number users feel. Measure both, as in lab 1, before you turn on time-slicing in production.
+</Callout>
+
+<Quiz
+  id="gpu-sharing-virtualization"
+  questions={[
+    {
+      q: "Two containers on the same host both use the GPU. How many NVIDIA kernel drivers are involved?",
+      options: ["Two, one per container", "One: containers share the host's kernel driver", "Zero, containers use a userspace driver", "It depends on the CUDA version in each image"],
+      answer: 1,
+      explain: "Containers are processes on the host kernel. The toolkit exposes the device files and injects user-space libraries that match the host driver."
+    },
+    {
+      q: "Which sharing mode isolates memory bandwidth between tenants?",
+      options: ["Time-slicing", "MPS with CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "MIG", "Running each tenant in its own container"],
+      answer: 2,
+      explain: "MIG instances get dedicated memory controllers and L2 slices. MPS can cap SMs, but bandwidth and cache stay shared."
+    },
+    {
+      q: "Under default time-slicing, why does a light decode workload's ITL get spiky when a heavy job shares the GPU?",
+      options: ["The heavy job steals its KV cache", "Its short kernels wait for the other context's time slice to end", "Time-slicing halves the clock speed", "The driver throttles both processes to 50% power"],
+      answer: 1,
+      explain: "Contexts take turns on the whole GPU, so each small step can wait behind a full slice of the other tenant's work."
+    },
+    {
+      q: "You rent an 'H100 VM' from a cloud provider. How does the GPU most likely reach your VM?",
+      options: ["Emulated in software", "MPS on the host", "PCIe passthrough via VFIO/IOMMU", "Over the network with RDMA"],
+      answer: 2,
+      explain: "Cloud GPU instances pass the physical device through, which is why they perform like bare metal."
+    },
+    {
+      q: "You must run untrusted customer code on shared GPUs. Which is the most appropriate isolation?",
+      options: ["Time-slicing with namespaces", "MPS with memory limits", "VMs with passthrough or MIG-backed vGPU", "One container per customer"],
+      answer: 2,
+      explain: "Containers share the host kernel and driver. For untrusted tenants you want a hypervisor boundary, plus hardware partitioning if the GPU is shared."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "NVIDIA Multi-Instance GPU User Guide", url: "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/index.html", type: "docs", note: "Profiles, placement rules, nvidia-smi mig commands, supported GPUs." },
+    { title: "NVIDIA Multi-Process Service documentation", url: "https://docs.nvidia.com/deploy/mps/index.html", type: "docs", note: "How MPS works, client limits, resource provisioning, failure behaviour." },
+    { title: "GPU Operator: GPU sharing (time-slicing)", url: "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html", type: "docs", note: "The Kubernetes side of time-slicing and its caveats." },
+    { title: "NVIDIA Container Toolkit: CDI support", url: "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html", type: "docs", note: "How device specs get GPUs into containers." },
+    { title: "Linux kernel: VFIO", url: "https://docs.kernel.org/driver-api/vfio.html", type: "docs", note: "IOMMU groups, containers and devices, from the source." },
+    { title: "Arch Wiki: PCI passthrough via OVMF", url: "https://wiki.archlinux.org/title/PCI_passthrough_via_OVMF", type: "docs", note: "The best practical walkthrough of GPU passthrough to a KVM guest." },
+    { title: "NVIDIA Virtual GPU (vGPU) documentation", url: "https://docs.nvidia.com/vgpu/index.html", type: "docs", note: "vGPU architecture, profiles and supported hypervisors." }
+  ]}
+/>

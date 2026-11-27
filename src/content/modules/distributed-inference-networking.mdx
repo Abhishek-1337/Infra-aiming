@@ -1,0 +1,496 @@
+## Why leave the box at all?
+
+Module 11 kept everything inside one machine, where GPUs talk over NVLink at hundreds of GB/s. You leave that comfort zone for three reasons:
+
+1. **The model doesn't fit in one node.** DeepSeek-V3/R1-class MoE models (~670B parameters) or Llama 405B in BF16 don't fit in 8× 80 GB.
+2. **Different work wants different machines.** Prefill is compute-bound, decode is bandwidth-bound. Putting them on separate pools of GPUs (**disaggregation**) lets you size and tune each.
+3. **MoE wants many GPUs.** Spreading experts over 16–64+ GPUs (**wide expert parallelism**) gives each GPU fewer experts and larger batches per expert.
+
+All three move data between machines on every request, or even every token. So this module is half distributed systems and half networking.
+
+<KeyIdea>
+Inside a node you have ~450–900 GB/s per GPU (NVLink). Between nodes you have ~25–50 GB/s per GPU, even with the best NICs. That 10–20× cliff decides which parallelism goes where: **tensor parallel inside the node, pipeline / expert / data parallel or disaggregation across nodes.**
+</KeyIdea>
+
+## The network stack, bottom up
+
+| Link | Per-GPU bandwidth (one direction, roughly) | Latency (small message) | Where you meet it |
+|---|---|---|---|
+| NVLink 4 + NVSwitch (H100 HGX) | ~450 GB/s | ~2–5 µs (NCCL) | GPUs in one 8-GPU node |
+| NVLink 5 (B200), NVL72 racks | ~900 GB/s | similar | Blackwell nodes; GB200 NVL72 extends NVLink to a whole rack |
+| PCIe 5.0 x16 | ~50 GB/s practical | ~5–10 µs | GPU ↔ CPU, GPU ↔ NIC, "PCIe" GPU servers |
+| InfiniBand NDR (400 Gb/s per NIC) | ~50 GB/s if 1 NIC per GPU | ~2–5 µs (RDMA) | Training/inference clusters |
+| RoCE v2 (400 GbE with RDMA) | ~50 GB/s if 1 NIC per GPU | a bit higher, needs a tuned lossless network | Cloud GPU clusters, Ethernet-based AI fabrics |
+| Plain TCP over 100 GbE | ~10 GB/s per node, shared | 20–50 µs+ | Ordinary VMs, Kubernetes pod networks |
+
+Bits vs bytes trips everyone up: NICs are sold in **gigabits** per second, GPUs in **gigabytes**. 400 Gb/s = 50 GB/s. An H100 node typically has **8 NICs**, one per GPU, so the node has 8 × 50 = 400 GB/s off-box versus 8 × 450 GB/s of NVLink inside.
+
+### TCP vs RDMA
+
+With TCP, every byte goes GPU → (copy) → CPU memory → kernel network stack → NIC, and the reverse on the other side. CPU cycles, copies and kernel context switches add latency and cap throughput.
+
+**RDMA** (Remote Direct Memory Access) lets the NIC read and write memory on the remote machine directly. There's no kernel on the data path and no CPU copies. **GPUDirect RDMA** goes one step further: the NIC reads and writes **GPU memory** directly over PCIe, so the data never touches host RAM. That's what NCCL uses between nodes on a properly configured cluster.
+
+### InfiniBand vs RoCE v2
+
+Both carry RDMA.
+
+- **InfiniBand** is its own network: its own switches, its own subnet manager, and credit-based flow control, so it's lossless by design. It's the traditional choice for big training clusters.
+- **RoCE v2** is RDMA over regular Ethernet/UDP. It's cheaper and familiar to operate, but RDMA hates packet loss, so it needs priority flow control (PFC) and congestion control (ECN/DCQCN) tuned carefully. Most cloud GPU clusters use RoCE or a vendor variant (AWS EFA uses its own SRD protocol, for example).
+
+### Topology: rails and fat trees
+
+In a **rail-optimized** design, NIC 0 of every node connects to switch 0 ("rail 0"), NIC 1 to switch 1, and so on. Collective traffic between "GPU *i* on node A" and "GPU *i* on node B" then crosses just one switch hop. Above the rails, a **fat-tree** (or a similar topology) gives full bisection bandwidth, so any half of the cluster can talk to the other half at full speed. When you hear "non-blocking fabric", that's what's meant.
+
+<Callout type="warn" title="The most common multi-node performance bug">
+NCCL silently falling back from RDMA to **TCP sockets** because a driver, a kernel module (`nvidia-peermem`), a container device mount or an environment variable is missing. Everything still *works*, just 10× slower. Always check the `NCCL_DEBUG=INFO` log for `NET/IB` (good) versus `NET/Socket` (fallback).
+</Callout>
+
+## NCCL across machines
+
+The collectives you met in module 11 work the same across nodes; NCCL picks the algorithm and transport.
+
+- **Rings** pipeline the data around all GPUs. Bandwidth-optimal for big messages, but latency grows with the number of GPUs (2 × (n − 1) steps).
+- **Trees** (double binary trees) need only ~log(n) steps. Better for small messages at large scale. NCCL switches between them by message size (`NCCL_ALGO` overrides it, for experiments only).
+- **algbw vs busbw.** `algbw = bytes / time`. For all-reduce, **busbw = algbw × 2(n − 1)/n**: the traffic each GPU's link actually carries. Compare busbw with the link speed. If it's far below, something's wrong.
+
+Environment variables you will actually type:
+
+| Variable | What it does |
+|---|---|
+| `NCCL_DEBUG=INFO` | Prints topology, chosen transports (`P2P`, `SHM`, `NET/IB`, `NET/Socket`), rings/trees. **Always your first step.** |
+| `NCCL_SOCKET_IFNAME=eth0` | Which interface to use for bootstrap and socket transport (avoid `docker0`, `lo`) |
+| `NCCL_IB_HCA=mlx5_0,mlx5_1` | Which InfiniBand/RoCE adapters to use |
+| `NCCL_P2P_DISABLE=1` / `NCCL_IB_DISABLE=1` | Turn transports off to bisect hangs or check fallbacks |
+| `NCCL_NET_GDR_LEVEL` | When to use GPUDirect RDMA, based on PCIe distance between GPU and NIC |
+
+`GLOO_SOCKET_IFNAME` is the equivalent for the CPU `gloo` backend, which you'll use in the no-GPU labs.
+
+### The cost model you can carry in your head
+
+The classic **alpha-beta** model: one message costs `α + bytes / β` (α = latency, β = bandwidth). A ring all-reduce over `n` GPUs costs about `2(n − 1) · α + 2(n − 1)/n · bytes / β`. Play with it before you pay for a cluster:
+
+<PyRunner
+  title="Ring all-reduce and KV transfer: napkin math"
+  code={`
+# alpha-beta model of a ring all-reduce
+def ring_allreduce(bytes_, n, alpha_s, beta_GBps):
+    return 2 * (n - 1) * alpha_s + 2 * (n - 1) / n * bytes_ / (beta_GBps * 1e9)
+
+links = {                       # (latency per hop, per-GPU bandwidth in GB/s)
+    "NVLink (in node)": (3e-6, 450),
+    "IB NDR (RDMA)":    (5e-6, 50),
+    "TCP 100GbE":       (30e-6, 10),
+}
+hidden, batch, layers = 8192, 16, 80   # Llama-70B-ish decode step
+msg = batch * hidden * 2                # BF16 activations, bytes per all-reduce
+for name, (a, b) in links.items():
+    per = ring_allreduce(msg, 8, a, b)
+    print(f"{name:18s} one all-reduce {per*1e6:7.1f} us | x{2*layers} per token = {2*layers*per*1e3:6.2f} ms")
+
+# Disaggregation: shipping a prompt's KV cache from the prefill node to the decode node
+kv_per_token = 2 * 80 * 8 * 128 * 2      # Llama-70B: 2 x layers x kv_heads x head_dim x BF16 = 320 KiB
+for prompt in [512, 4096, 32768]:
+    size = kv_per_token * prompt
+    print(f"prompt {prompt:6d} tok -> KV {size/1e9:6.2f} GB:",
+          ", ".join(f"{name.split()[0]} {size/(b*1e9)*1e3:7.1f} ms" for name, (a, b) in links.items()))
+# Try: TP=8 across nodes (put "IB" numbers into the first loop). Is ~0.3 ms/token of comms OK?
+# Try: FP8 KV cache (halve kv_per_token). Try: a model with 4x fewer KV heads.
+`}
+/>
+
+## Multi-node serving in practice
+
+The standard recipe for a model that needs more than one node: **tensor parallel inside each node, pipeline parallel across nodes.** TP's all-reduces stay on NVLink; only PP's occasional activation hand-offs cross the slower network.
+
+With vLLM this is usually done on a **Ray** cluster (check the vLLM docs for your version; the details move):
+
+```bash
+# node 0 (head)
+ray start --head --port=6379
+# node 1..N (workers)
+ray start --address=<head-ip>:6379
+# on the head: 2 nodes x 8 GPUs, TP inside the node, PP across nodes
+vllm serve deepseek-ai/DeepSeek-V3 \
+  --tensor-parallel-size 8 --pipeline-parallel-size 2 \
+  --distributed-executor-backend ray
+```
+
+Every node needs the **same** model files, image and library versions, and the right `NCCL_SOCKET_IFNAME` / `NCCL_IB_HCA`. Most "multi-node vLLM hangs at startup" stories are a version mismatch, a firewall between nodes, or NCCL choosing the wrong interface.
+
+<Callout type="tip" title="Predict, then check">
+
+Open the planner below. Predict: for Llama 3.1 405B on 16× H100 (2 nodes), what does TP=16 over the node-to-node link cost per token compared with TP=8 × PP=2? Pick "100 GbE between nodes" as the interconnect for the cross-node case. Then try it.
+
+</Callout>
+
+<ParallelismViz />
+
+Things to notice: TP across the slow link puts communication in charge of the step time. PP=2 adds only one hand-off per token, but it does nothing for single-request latency. With many requests in flight, both stages stay busy.
+
+## Disaggregated prefill and decode
+
+Recall module 06 and the engine you built in module 08: a long prompt's prefill shares the GPU with everyone's decode steps. Chunked prefill limits the damage, but prefill and decode still fight over the same GPU and the same token budget.
+
+**Disaggregation** runs them on different workers:
+
+```text
+           ┌─────────────── prefill pool (compute-bound) ───────────────┐
+request ──►│ run the prompt, produce first token + KV cache              │
+           └──────────────┬──────────────────────────────────────────────┘
+                          │  KV cache: 2 × layers × kv_heads × head_dim × bytes × prompt_tokens
+                          ▼  (NVLink, RDMA, or TCP)
+           ┌─────────────── decode pool (bandwidth-bound) ──────────────┐
+           │ import KV, generate token after token, large batches        │──► stream
+           └─────────────────────────────────────────────────────────────┘
+```
+
+What you gain:
+
+- **Decode latency stops spiking** when long prompts arrive, because decode GPUs never run prefill.
+- **Independent scaling.** RAG with 8k-token prompts and short answers needs mostly prefill capacity. A chat assistant with short prompts and long answers needs mostly decode capacity.
+- **Different hardware and parallelism per phase.** For example: compute-heavy GPUs with TP for prefill, memory-rich GPUs with big batches for decode.
+
+What you pay:
+
+- **KV transfer.** Llama-70B carries ~320 KiB of KV per prompt token. A 4k-token prompt is ~1.3 GB to move before decoding can start, which is fine over RDMA (~30 ms) and painful over TCP.
+- **Complexity.** Two pools, a router that knows about both, KV memory management on both sides, and failure handling when a transfer dies halfway.
+- **Idle capacity** when the mix doesn't match the pool sizes.
+
+Where this lives in real systems (it's moving fast, so check current docs): **DistServe** and **Splitwise** (the papers that made the case), **Mooncake** (Moonshot AI's KV-cache-centric serving, with a distributed KV store), vLLM's **KV connector** interface and NVIDIA **NIXL** for GPU-to-GPU KV transfer, SGLang's PD disaggregation mode, NVIDIA **Dynamo**, and **llm-d** on Kubernetes.
+
+<Project stage="12" title="Disaggregate tinyserve">
+
+You'll split your engine into three processes, all in `tinyserve/disagg/`:
+
+| File | Role |
+|---|---|
+| `prefill_worker.py` | A normal tinyserve engine that stops each sequence after its first token. It **exports** the prompt's KV (`engine.export_kv(seq)`), aborts the sequence to free its blocks, and returns first token + KV as a safetensors blob. |
+| `decode_worker.py` | A normal engine whose requests arrive with KV attached. `engine.import_kv(seq, k, v)` allocates blocks, writes the K/V into them, and queues the sequence as a decode. If memory is short, it falls back to recomputing the prompt locally. |
+| `proxy.py` | OpenAI-compatible front door. It calls prefill, **streams the first token to the client immediately**, forwards the KV to decode, and re-streams the rest. `/stats` shows KV bytes and timings. It can emulate a slower network (`--emulate-gbps`, `--emulate-latency-ms`). |
+| `wire.py` | The transfer format: safetensors (no pickle, so it's safe across machines) with JSON metadata. |
+
+The two engine helpers are the interesting part. Export is a gather; import is the reverse plus a tiny bit of bookkeeping:
+
+```python
+def export_kv(self, seq):
+    idx = torch.tensor(self.kv_cache.slots(seq, 0, seq.num_computed_tokens))
+    k = torch.stack([kc[idx] for kc in self.kv_cache.k])   # [layers, n, kv_heads, head_dim]
+    v = torch.stack([vc[idx] for vc in self.kv_cache.v])
+    return k.cpu(), v.cpu()
+
+def import_kv(self, seq, k, v):
+    n = k.shape[1]                                          # prompt tokens with KV
+    if not self.kv_cache.allocate(seq, n):                  # paged: grab blocks
+        return False
+    idx = torch.tensor(self.kv_cache.slots(seq, 0, n))
+    for layer in range(len(self.kv_cache.k)):
+        self.kv_cache.k[layer][idx] = k[layer]
+        self.kv_cache.v[layer][idx] = v[layer]
+    seq.num_computed_tokens = n        # the scheduler now sees exactly 1 new token: a decode
+    self.add_sequence(seq)
+    return True
+```
+
+Notice that the decode worker can use a **different block size** from the prefill worker, because the KV travels as a flat per-token array. That's a test in `tests/test_disagg.py`, alongside "disaggregated output == colocated output, token for token".
+
+</Project>
+
+<Lab id="distributed-disagg-tinyserve" title="Disaggregated tinyserve: measure the KV transfer and the interference it removes" level="advanced" time="90 min" env="laptop CPU (3 processes); optionally 2 GPUs or 2 machines">
+
+<NoGpu title="Runs on a laptop CPU">
+
+All three processes run on CPU. Give the two workers separate thread pools (`--threads 5` each on a 10-core machine) so they don't fight over cores, and give the colocated baseline a similar total. On a GPU box, put the prefill and decode workers on different GPUs (`CUDA_VISIBLE_DEVICES=0` and `=1`) and the transfer goes through host memory.
+
+</NoGpu>
+
+<Step n={1} title="Predict the KV size">
+
+For SmolLM2-135M (30 layers, 3 KV heads, head_dim 64, float32 on CPU), how many bytes of KV per prompt token? How big is the transfer for a 1,500-token prompt? How long would it take over 1 Gb/s?
+
+</Step>
+
+<Step n={2} title="Start the three processes">
+
+```bash
+python -m tinyserve.disagg.prefill_worker --device cpu --threads 5 --port 8101 --max-num-batched-tokens 2048
+python -m tinyserve.disagg.decode_worker  --device cpu --threads 5 --port 8102 --max-num-seqs 16
+python -m tinyserve.disagg.proxy --port 8100 --prefill http://127.0.0.1:8101 --decode http://127.0.0.1:8102
+curl -s localhost:8100/v1/completions -H 'content-type: application/json' \
+  -d '{"prompt":"The capital of France is","max_tokens":20,"temperature":0}'
+curl -s localhost:8100/stats
+```
+
+</Step>
+
+<Step n={3} title="Mixed load: chat users + long prompts">
+
+Run two benchmarks **at the same time** against the proxy: 8 chat users with short prompts and long answers, and 2 users sending 1,500-token prompts with tiny answers.
+
+```bash
+python -m tinyserve.bench --base-url http://127.0.0.1:8100/v1 --model x \
+  --num-prompts 12 --concurrency 2 --input-len 1500 --output-len 4 --json long.json &
+python -m tinyserve.bench --base-url http://127.0.0.1:8100/v1 --model x \
+  --num-prompts 32 --concurrency 8 --input-len 64 --output-len 96 --json chat_mixed.json
+```
+
+Also run the chat benchmark **alone**. Then repeat everything against one colocated `python -m tinyserve.server --device cpu --port 8100 --max-num-batched-tokens 2048`, and once more with `--max-num-batched-tokens 128` (chunked prefill, module 08).
+
+</Step>
+
+<Step n={4} title="Slow down the network">
+
+Restart the proxy with `--emulate-gbps 1 --emulate-latency-ms 1` and rerun the mixed load. Which metric moves: TTFT or the gap between the first and second token? Why?
+
+</Step>
+
+<Hint>
+
+KV per token = 2 × layers × kv_heads × head_dim × bytes = 2 × 30 × 3 × 64 × 4. The proxy streams the first token **before** forwarding the KV, so transfer time shows up after the first token, not in TTFT.
+
+</Hint>
+
+<Solution>
+
+KV per token = 46,080 bytes (45 KiB). `/stats` measured **46,081 bytes per prompt token**: the formula plus a few bytes of safetensors header. A 1,500-token prompt ships ~69 MB, about 0.55 s at 1 Gb/s.
+
+Measured on an Apple M4 CPU (SmolLM2-135M, float32), all four setups run back to back. "Chat" means 8 concurrent users, 64-token prompts and 96-token answers. "Long" means 2 concurrent users sending 1,500-token prompts.
+
+| Setup | Chat alone: tok/s, ITL p95 | Chat during long prompts: tok/s | ITL p95 / p99 | Long-prompt TTFT p50 |
+|---|---|---|---|---|
+| Colocated, budget 2048 (no chunking) | 153, 99 ms | 52 | 145 / **4,020 ms** | 4.4 s |
+| Colocated, budget 128 (chunked prefill) | 273, 31 ms | 64 | 427 / 465 ms | 6.1 s |
+| Disaggregated (5 + 5 threads) | 166, 55 ms | **77** | 308 / **422 ms** | **2.5 s** |
+| Disaggregated over emulated 1 Gb/s + 1 ms | 185, 69 ms | 73 | 266 / 363 ms | 1.9 s |
+
+<Callout type="warn" title="These are noisy numbers">
+They came from a laptop that was busy with other work (load average 4–7), and a first round gave chat-alone throughput anywhere from 115 to 250 tok/s for the same setups. Only differences of **several times** are trustworthy here. Run each setup at least twice and treat small gaps as noise. That's a good habit on shared GPU nodes too.
+</Callout>
+
+What held up in both rounds:
+
+- **Without chunking, a long prompt freezes everyone.** Chat's worst inter-token gap is ~4 s: one 1,500-token prefill landed in the same step as the decodes. That happened in both rounds (3.9 s and 4.0 s).
+- **Disaggregation removes the freeze.** Chat's p99 gap drops to ~0.2–0.4 s, and mixed-load throughput goes up. Long prompts also get their first token sooner, because they no longer queue behind decode steps.
+- **Chunked prefill is the cheap fix inside one engine.** It closes most of the gap (p99 465 ms) with no KV transfer and no second process. It pays for it by making long prompts wait longer (TTFT 6.1 s), because each now trickles through in 128-token chunks. Try the experiment yourself before reaching for disaggregation.
+- **Disaggregation isn't free.** The decode side only has half the cores, the prefill worker sits idle between long prompts, and every request pays a KV handoff (mean **157 ms** on localhost, measured from sending the KV to the first decode token. Of that, the import itself is ~7 ms; the rest is the transfer, deserialization and one decode step).
+- **The slow network** added ~100 ms per request (12 MB average at 1 Gb/s) to the handoff (254 vs 157 ms) but **not to TTFT**, because the first token was already streamed. Real systems hide the transfer by sending each layer's KV as soon as it's computed, over RDMA.
+
+</Solution>
+
+</Lab>
+
+## Expert parallelism for MoE models
+
+In a mixture-of-experts layer, a small router picks the top-k experts (say 8 of 256) for each token. With **expert parallelism (EP)**, experts are spread across GPUs, and every MoE layer does two **all-to-all** exchanges:
+
+1. **Dispatch:** send each token's hidden state to the GPUs holding its chosen experts.
+2. **Combine:** send the expert outputs back and sum them, weighted by the router's scores.
+
+That's latency-sensitive, uneven (popular experts get more tokens) traffic, on every layer, for every token. DeepSeek's serving setup made **wide EP** famous: dozens of GPUs, each holding few experts, so each expert sees a big batch, plus specialized all-to-all kernels (the open-source DeepEP library) that overlap communication with compute. vLLM and SGLang support EP (in vLLM, `--enable-expert-parallel`, usually combined with data parallel attention; check your version's docs).
+
+Rules of thumb:
+
+- **EP inside a node** (NVLink) is the easy win. EP **across nodes** needs RDMA and careful kernels.
+- **Load balance matters.** "Hot" experts get replicated (vLLM calls it EPLB, expert-parallel load balancing).
+- Attention layers in MoE models are often run **data parallel** while MoE layers are expert-parallel, so the two parts of each layer use different parallelism.
+
+<Lab id="distributed-netem-tp" title="Two-container tensor parallelism with a bad network on purpose" level="advanced" time="60 min" env="Docker (Linux host or Docker Desktop), CPU is fine">
+
+<NoGpu title="This lab is CPU-only by design">
+
+Each container is a "node" and gloo is the "NCCL". `tc netem` lets you dial in latency and bandwidth limits so you can feel what a slow cross-node link does to tensor parallelism.
+
+</NoGpu>
+
+<Step n={1} title="Build an image and a network">
+
+```bash
+# Dockerfile next to your tinyserve checkout
+cat > Dockerfile <<'DOCKER'
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 iperf3 && rm -rf /var/lib/apt/lists/*
+COPY tinyserve /app/tinyserve
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+ && pip install --no-cache-dir -e /app/tinyserve
+WORKDIR /app/tinyserve
+DOCKER
+printf 'tinyserve/.venv\n**/__pycache__\n' > .dockerignore   # don't copy your local venv into the image
+docker build -t tinyserve-cpu .
+docker network create tsnet
+```
+
+</Step>
+
+<Step n={2} title="Three nodes, TP=3 across them">
+
+SmolLM2-135M needs a TP size that divides 3, so use 3 containers with one process each. `--cap-add NET_ADMIN` allows `tc` inside the container:
+
+```bash
+for i in 0 1 2; do
+  docker run -d --rm --name node$i --hostname node$i --network tsnet --cap-add NET_ADMIN \
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface tinyserve-cpu sleep infinity
+done
+for i in 0 1 2; do
+  docker exec -d node$i bash -c "GLOO_SOCKET_IFNAME=eth0 torchrun --nnodes 3 --node-rank $i --nproc-per-node 1 \
+    --master-addr node0 --master-port 29500 -m tinyserve.tp --device cpu --threads 2 --batch 4 \
+    --max-tokens 32 --json /tmp/tp.json > /tmp/tp.log 2>&1"
+done
+sleep 60; docker exec node0 cat /tmp/tp.log | tail -15
+```
+
+</Step>
+
+<Step n={3} title="Add latency, then limit bandwidth">
+
+```bash
+for i in 0 1 2; do docker exec node$i tc qdisc add dev eth0 root netem delay 1ms; done
+# rerun step 2's torchrun loop, compare tokens_per_s and allreduce_share
+for i in 0 1 2; do docker exec node$i tc qdisc change dev eth0 root netem delay 1ms rate 100mbit; done
+# rerun again
+docker exec node1 bash -c "iperf3 -s -D"; docker exec node0 iperf3 -c node1 -t 5   # confirm the limit
+```
+
+Remove the shaping with `tc qdisc del dev eth0 root`.
+
+</Step>
+
+<Hint>
+
+If `tc` fails with "Specified qdisc not found", your Docker kernel lacks `sch_netem` (some Docker Desktop versions). Use a Linux VM, or emulate the network in the disaggregation lab with the proxy's `--emulate-*` flags instead. If torchrun hangs, check that all three containers resolve `node0` and that `GLOO_SOCKET_IFNAME` names the right interface (`ip addr` inside the container).
+
+</Hint>
+
+<Solution>
+
+Predict before running: decoding 32 tokens does 2 × 30 × 32 ≈ 1,900 all-reduces per rank, plus the prefill ones. A ring all-reduce over 3 nodes takes 2 × (3 − 1) = 4 network hops, so **+1 ms of latency per hop adds roughly 4 ms per all-reduce** (more if round trips are needed). That's about 1,900 × 4 ms ≈ 8 s of extra time, and tokens/s collapses. Bandwidth limits barely matter here (each message is a few KB), until you raise `--batch` a lot. That's the module 11 lesson again, at a bigger scale: **TP is latency-bound**, which is why it stays on NVLink and why cross-node splits use PP, EP or disaggregation instead.
+
+</Solution>
+
+</Lab>
+
+<Lab id="distributed-measure-fabric" title="Measure a real cluster fabric: iperf3, ib_write_bw, nccl-tests" level="advanced" time="60 min (read-along or ~1 h on 2 rented nodes)">
+
+<NoGpu title="Read along, then run the CPU parts">
+
+Two multi-GPU nodes with InfiniBand or RoCE cost real money for an hour. Read the expected outputs below, run `iperf3` between two containers or two laptops on your Wi-Fi to practise the method, and run the module 11 PyTorch all-reduce script over gloo between them. The skill is **knowing what number to expect and how to tell a fallback from a healthy link**.
+
+</NoGpu>
+
+<Step n={1} title="TCP baseline with iperf3">
+
+```bash
+node-b$ iperf3 -s
+node-a$ iperf3 -c node-b -P 8 -t 10      # 8 parallel streams; one stream rarely fills a fast NIC
+```
+
+A 100 GbE link should give ~90 Gb/s with enough streams. A cloud VM's "up to 25 Gb/s" often means less for a single flow.
+
+</Step>
+
+<Step n={2} title="RDMA bandwidth with perftest">
+
+```bash
+ibv_devices                                   # list RDMA adapters (mlx5_0, ...)
+node-b$ ib_write_bw -d mlx5_0 --report_gbits
+node-a$ ib_write_bw -d mlx5_0 --report_gbits node-b
+```
+
+Healthy NDR shows close to 400 Gb/s per adapter for large messages. Add `--use_cuda=0` (if your perftest build supports it) to test **GPUDirect RDMA** from GPU memory.
+
+</Step>
+
+<Step n={3} title="NCCL across nodes">
+
+```bash
+# build with MPI support, then run 1 process per GPU on 2 nodes x 8 GPUs
+make MPI=1 MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi CUDA_HOME=/usr/local/cuda
+NCCL_DEBUG=INFO mpirun -np 16 -H node-a:8,node-b:8 \
+  -x NCCL_DEBUG -x NCCL_SOCKET_IFNAME=eth0 -x NCCL_IB_HCA=mlx5 \
+  ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
+```
+
+Find the `NET/IB` or `NET/Socket` line, and the `busbw` for the biggest messages.
+
+</Step>
+
+<Hint>
+
+If busbw is in single-digit GB/s and the log says `NET/Socket`, NCCL isn't using RDMA. Check that `nvidia-peermem` is loaded (for GPUDirect), that the RDMA devices are mounted into the container (`--device=/dev/infiniband`), and that `NCCL_IB_HCA` matches `ibv_devices`.
+
+</Hint>
+
+<Solution>
+
+What "good" looks like varies by cluster, so compare against your provider's published numbers. The shape is always the same:
+
+- `iperf3` (TCP) gets tens of Gb/s and burns CPU.
+- `ib_write_bw` gets close to the NIC's line rate.
+- Cross-node `all_reduce_perf` with a healthy RDMA fabric shows large-message busbw **several times higher** than the socket fallback, and small-message latency in the tens of microseconds, not milliseconds.
+
+The single most valuable output is the `NCCL_DEBUG` line naming the transport. Save it in your notes for every new cluster.
+
+</Solution>
+
+</Lab>
+
+<Notebook id="distributed-notes" prompt="KV bytes per token (predicted vs /stats), colocated vs disaggregated under mixed load (ITL p99, throughput), TP across containers with/without netem, the NCCL transport you saw:" />
+
+<Curiosity>
+
+- The proxy sends the KV only **after** prefill finishes. Real systems stream each layer's KV as soon as that layer is done, overlapping transfer with compute. How much of the ~157 ms handoff could that hide? Try it: export per layer inside `Attention.forward`.
+- With prefix caching on the **decode** worker, a second request with the same system prompt doesn't need that part of the KV shipped at all. What would the proxy need to know to skip it? (This is the core idea of Mooncake's KV store and llm-d's KV-aware routing.)
+- Prefill and decode workers are both just tinyserve. What ratio of prefill to decode workers would you run for RAG (8k-token prompts, 200-token answers) versus a coding agent (2k-token prompts, 2k-token answers)?
+- Put the decode worker on a GPU and the prefill worker on a CPU. The KV crosses dtypes and devices. Does the output still match? What does that tell you about heterogeneous disaggregation?
+- Why is expert parallelism's all-to-all harder on a network than tensor parallelism's all-reduce? Think about message sizes, who talks to whom, and load imbalance.
+
+</Curiosity>
+
+<Quiz
+  id="distributed-inference-networking"
+  questions={[
+    {
+      q: "A node has 8 GPUs and 8× 400 Gb/s NICs. Roughly how does per-GPU cross-node bandwidth compare with NVLink 4 inside the node?",
+      options: ["About the same", "About 50 GB/s vs ~450 GB/s: roughly 10× less", "Cross-node is faster because of RDMA", "About 400 GB/s vs 450 GB/s"],
+      answer: 1,
+      explain: "400 Gb/s is 50 GB/s. That 10× cliff is why tensor parallelism stays inside the node."
+    },
+    {
+      q: "Your multi-node job works but is 10× slower than expected. NCCL_DEBUG=INFO shows `NET/Socket`. What does it mean?",
+      options: ["Everything is fine", "NCCL fell back to TCP sockets instead of RDMA (InfiniBand/RoCE)", "NVLink is disabled", "The model is too big"],
+      answer: 1,
+      explain: "Check nvidia-peermem, RDMA device mounts in the container, and NCCL_IB_HCA. You want NET/IB."
+    },
+    {
+      q: "Why does disaggregating prefill and decode help decode latency under mixed load?",
+      options: ["The KV cache becomes smaller", "Decode GPUs never have to run long prefills, so token gaps no longer spike when long prompts arrive", "Prefill becomes memory-bound", "It removes the need for a KV cache"],
+      answer: 1,
+      explain: "Prefill/decode interference goes away. The price is shipping KV between pools."
+    },
+    {
+      q: "Llama-70B has ~320 KiB of KV per token. Roughly how much has to move for a 4,096-token prompt in a disaggregated setup?",
+      options: ["~1.3 MB", "~13 MB", "~1.3 GB", "~13 GB"],
+      answer: 2,
+      explain: "320 KiB × 4,096 ≈ 1.34 GB. Fine over RDMA (tens of ms), painful over TCP."
+    },
+    {
+      q: "In tinyserve's disaggregated setup, why doesn't a slower network increase TTFT much?",
+      options: ["The network isn't used", "The proxy streams the first token from the prefill worker before forwarding the KV to the decode worker", "TTFT is measured on the decode worker", "The KV is compressed to zero"],
+      answer: 1,
+      explain: "The transfer delays the second token instead. Real systems overlap the transfer with prefill to hide it."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized LLM Serving", url: "https://arxiv.org/abs/2401.09670", type: "paper", note: "The case for disaggregation, with the goodput framing from module 06." },
+    { title: "Splitwise: Efficient Generative LLM Inference Using Phase Splitting", url: "https://arxiv.org/abs/2311.18677", type: "paper", note: "Different hardware for prefill and decode, from Microsoft." },
+    { title: "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving", url: "https://arxiv.org/abs/2407.00079", type: "paper", note: "Production disaggregation with a distributed KV cache store." },
+    { title: "NCCL user guide: environment variables", url: "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html", type: "docs", note: "Every knob in the table above, and many more." },
+    { title: "NVIDIA nccl-tests", url: "https://github.com/NVIDIA/nccl-tests", type: "repo", note: "The standard way to measure collectives, including busbw vs algbw (see its PERFORMANCE.md)." },
+    { title: "vLLM: parallelism and scaling (multi-node)", url: "https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html", type: "docs", note: "TP + PP across nodes with Ray, and expert parallel." },
+    { title: "llm-d", url: "https://github.com/llm-d/llm-d", type: "repo", note: "Kubernetes-native distributed inference: disaggregation and KV-aware routing." },
+    { title: "NVIDIA Dynamo", url: "https://github.com/ai-dynamo/dynamo", type: "repo", note: "Datacenter-scale inference framework with disaggregated serving and NIXL KV transfer." },
+    { title: "Megatron-LM", url: "https://arxiv.org/abs/1909.08053", type: "paper", note: "Where tensor parallelism comes from. Revisit it with the network numbers in mind." }
+  ]}
+/>

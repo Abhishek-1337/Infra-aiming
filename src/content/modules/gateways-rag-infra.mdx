@@ -1,0 +1,443 @@
+## From "a model server" to "a platform"
+
+Once more than one team uses your models, raw vLLM endpoints aren't enough. People ask:
+
+- "Can I get my own API key, and can you tell me what my team spent?"
+- "Can we use the self-hosted model by default but fall back to a hosted API when it's down?"
+- "Why did one batch job make chat slow for everyone?"
+- "We need embeddings and vector search for RAG. Do you run that too?"
+
+The answer is a thin layer of platform services in front of the models. The center of it is an **AI gateway**.
+
+```text
+apps ──► AI gateway ──► router ──► model servers (vLLM / SGLang / TEI)
+          │  auth, keys, quotas, budgets          │
+          │  rate limits (tokens!), fallbacks     └── hosted APIs (fallback)
+          │  logging, caching, guardrails
+          └──► metrics / traces / spend
+```
+
+## What a gateway does
+
+| Feature | Why you want it |
+|---|---|
+| **One OpenAI-compatible API** | Apps don't care whether a model is vLLM, Ollama or a hosted provider. Swap backends without code changes. |
+| **Virtual keys per team/app** | Revoke one key without breaking everyone. Attribute usage and cost. |
+| **Quotas and budgets** | Requests/min **and tokens/min**, plus $ budgets per key. |
+| **Fallbacks and retries** | Self-hosted model overloaded or down → retry on another replica or route to a hosted API. |
+| **Load balancing** | Spread across replicas, regions, or providers. |
+| **Logging and spend tracking** | Who called what, how many tokens, how long it took. |
+| **Caching and guardrails** | Optional: exact/semantic response cache, PII redaction, content filters. |
+
+Options: **LiteLLM Proxy** (open source, Python, very broad provider support, easiest to start), **Envoy AI Gateway** (Envoy-based, Kubernetes Gateway API), **Kong AI Gateway**, **Portkey**, plus the Kubernetes-native **Gateway API Inference Extension** for smart routing to self-hosted pods. Cloud providers have managed equivalents.
+
+## Rate limiting by tokens, not requests
+
+A request limit treats "hi" and "summarize this 100-page PDF" the same. LLM cost scales with **tokens**, so limit tokens per minute (TPM) as well as requests per minute (RPM). The classic algorithm is a **token bucket**: a bucket holds up to `capacity` tokens and refills at `rate` per second; each request spends its token count or gets rejected (HTTP 429).
+
+The wrinkle: you don't know the output length in advance. Gateways usually reserve an estimate (prompt tokens + `max_tokens`) and settle up when the response finishes.
+
+<PyRunner
+  title="Token-bucket rate limiter for LLM traffic"
+  code={`
+import random
+random.seed(3)
+
+class TokenBucket:
+    def __init__(self, rate_per_s, capacity):
+        self.rate = rate_per_s
+        self.capacity = capacity
+        self.tokens = capacity
+        self.t = 0.0
+
+    def allow(self, now, cost):
+        # refill based on elapsed time
+        self.tokens = min(self.capacity, self.tokens + (now - self.t) * self.rate)
+        self.t = now
+        if self.tokens >= cost:
+            self.tokens -= cost
+            return True
+        return False
+
+# Team limit: 20,000 tokens per minute, burst up to 8,000
+bucket = TokenBucket(rate_per_s=20000 / 60, capacity=8000)
+
+accepted = rejected = 0
+tokens_served = 0
+t = 0.0
+for i in range(300):
+    t += random.expovariate(0.3)              # ~1 request every 3 seconds
+    prompt = random.choice([50, 200, 800, 3000])
+    max_tokens = 512
+    cost = prompt + max_tokens                # reserve worst case up front
+    if bucket.allow(t, cost):
+        accepted += 1
+        actual_out = random.randint(20, max_tokens)
+        bucket.tokens += max_tokens - actual_out   # refund unused reservation
+        tokens_served += prompt + actual_out
+    else:
+        rejected += 1
+
+print(f"simulated {t:.0f} s: accepted={accepted} rejected={rejected}")
+print(f"tokens/min served: {tokens_served / t * 60:,.0f}")
+# Try: remove the refund line. How many more requests get rejected?
+# Try: a client that always sends max_tokens=4096 "just in case". What does it do to its own quota?
+`}
+/>
+
+## Routing: round-robin is not enough
+
+A Kubernetes Service sprays requests round-robin. For LLM servers that's wasteful in two ways:
+
+1. **Load isn't uniform.** One replica may be prefilling a 30k-token prompt while another is idle. Better: route to the replica with the shortest queue or lowest KV cache usage (from its metrics).
+2. **Prefix caches are per-replica.** If turn 5 of a conversation lands on a different replica than turns 1–4, the cached prefix is lost and the whole history is prefilled again. **Prefix-aware** (or KV-aware) routing sends requests sharing a prefix to the same replica, while still balancing load.
+
+Projects doing this: the **Gateway API Inference Extension** (endpoint picker using model server metrics), **llm-d**, the **vLLM production-stack router**, the **SGLang router**, and NVIDIA **Dynamo**. Some also do **disaggregated serving**: separate pools for prefill (compute-bound) and decode (memory-bound), shipping KV cache between them.
+
+There's also **model routing**: send easy requests to a small cheap model and hard ones to a big model, often decided by a small classifier or simple rules (prompt length, task type, user tier).
+
+## Caching responses
+
+- **Exact-match cache**: hash of (model, messages, parameters) → response. Safe, useful for repeated identical calls (tests, evals, popular FAQ queries), low hit rate for chat.
+- **Semantic cache**: embed the question, return a cached answer if a previous one is "close enough". High hit rate, but it can return a confidently wrong answer to a subtly different question ("refund policy for EU" vs "for US"). Use only where that risk is acceptable, and scope it per tenant.
+- **Prefix/KV cache** in the engine (module 06) is the one you almost always want; it's invisible to users and never changes answers.
+
+## RAG infrastructure
+
+Retrieval-augmented generation adds a search system next to your LLM. From an infra point of view, it's three services and a pipeline:
+
+1. **Ingestion pipeline (batch).** Load documents → split into chunks (e.g. 300–800 tokens with overlap) → embed each chunk → write vectors + text + metadata to a vector store. Re-run on change.
+2. **Embedding server.** A small encoder model (e.g. `BAAI/bge-small-en-v1.5`, 384 dims; larger models use 768–4096 dims). Serve it with **Hugging Face TEI** (text-embeddings-inference) or vLLM's pooling/embedding mode. Embedding models are small and fast; one GPU (or even CPU) handles a lot.
+3. **Vector database.** Stores vectors and does approximate nearest neighbor (ANN) search. **pgvector** (Postgres extension, great if you already run Postgres), **Qdrant**, **Milvus**, **Weaviate**, OpenSearch/Elasticsearch.
+4. **Query path (online).** Embed the question → top-k search → optional **reranker** (a cross-encoder that rescores, e.g. top 50 → best 5) → build the prompt → call the LLM through the gateway.
+
+### Sizing a vector store
+
+Raw vector memory is `num_vectors × dims × 4 bytes` (float32), plus index overhead (HNSW adds roughly 10–50%, depending on settings).
+
+| Chunks | Dims | Raw vectors |
+|---|---|---|
+| 1M | 384 | ~1.5 GB |
+| 10M | 1024 | ~41 GB |
+| 100M | 1024 | ~410 GB (needs quantization, disk-based indexes or sharding) |
+
+Most vector DBs support scalar or binary **quantization** of vectors (same idea as module 05) to cut this 4–32×.
+
+### Exact vs approximate search
+
+Exact search compares the query with every vector: perfect recall, but linear in the number of vectors. **ANN indexes** (HNSW graphs, IVF clusters) look at only a fraction of vectors and trade a little recall for a lot of speed. The knobs (`ef_search` in HNSW, `nprobe` in IVF) let you pick the point on that curve. Try it:
+
+<PyRunner
+  title="Brute-force vs IVF approximate search: recall vs work"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+rng = np.random.default_rng(0)
+
+N, D, K = 20000, 64, 10
+# fake "embeddings" with some cluster structure, L2-normalised for cosine similarity
+centers = rng.normal(size=(50, D))
+X = centers[rng.integers(0, 50, N)] + 0.6 * rng.normal(size=(N, D))
+X /= np.linalg.norm(X, axis=1, keepdims=True)
+queries = X[rng.choice(N, 100, replace=False)] + 0.1 * rng.normal(size=(100, D))
+queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+
+def exact(q):
+    return np.argsort(-(X @ q))[:K]
+
+# --- IVF index: k-means into C lists, search only the nprobe closest lists ---
+C = 100
+cent = X[rng.choice(N, C, replace=False)].copy()
+for _ in range(8):
+    assign = np.argmax(X @ cent.T, axis=1)
+    for c in range(C):
+        members = X[assign == c]
+        if len(members):
+            v = members.mean(0)
+            cent[c] = v / np.linalg.norm(v)
+assign = np.argmax(X @ cent.T, axis=1)
+lists = [np.where(assign == c)[0] for c in range(C)]
+
+def ivf(q, nprobe):
+    probe = np.argsort(-(cent @ q))[:nprobe]
+    cand = np.concatenate([lists[c] for c in probe])
+    best = cand[np.argsort(-(X[cand] @ q))[:K]]
+    return best, len(cand)
+
+truth = [set(exact(q)) for q in queries]
+print("nprobe  recall@10  vectors scanned (of", N, ")")
+for nprobe in [1, 2, 4, 8, 16, 32]:
+    rec, work = [], []
+    for q, t in zip(queries, truth):
+        got, n = ivf(q, nprobe)
+        rec.append(len(t & set(got)) / K)
+        work.append(n)
+    print(f"{nprobe:6d}  {np.mean(rec):9.3f}  {np.mean(work):10.0f}  ({np.mean(work)/N:.1%})")
+# Try: fewer clusters (C=20) or more noise (0.6 -> 1.0). How does the recall/work curve move?
+`}
+/>
+
+<Callout type="tip" title="RAG quality is mostly not an infra problem, until it is">
+Chunking, embedding model choice and reranking decide answer quality far more than which vector DB you pick. Your infra job: make re-indexing cheap and repeatable, keep embedding model versions consistent (a query embedded with model B can't search vectors from model A), and watch retrieval latency, which is added straight onto TTFT.
+</Callout>
+
+<Lab id="gateways-rag-infra-gateway" title="Put LiteLLM in front of your models: keys, quotas, fallbacks" level="intermediate" time="60 min" env="Docker. Backends: vLLM on a GPU, or Ollama on your laptop (CPU path)">
+
+<Step n={1} title="Write the gateway config">
+
+Save as `config.yaml`. The example uses Ollama on the host; swap in your vLLM endpoint if you have one.
+
+```yaml
+model_list:
+  - model_name: chat-small
+    litellm_params:
+      model: ollama_chat/qwen2.5:0.5b
+      api_base: http://host.docker.internal:11434
+  # a second deployment under the SAME name = load balancing across both
+  # - model_name: chat-small
+  #   litellm_params:
+  #     model: hosted_vllm/Qwen/Qwen2.5-1.5B-Instruct
+  #     api_base: http://my-gpu-box:8000/v1
+  - model_name: chat-backup
+    litellm_params:
+      model: ollama_chat/llama3.2:1b
+      api_base: http://host.docker.internal:11434
+
+router_settings:
+  routing_strategy: least-busy
+  num_retries: 2
+
+litellm_settings:
+  fallbacks: [{ "chat-small": ["chat-backup"] }]
+
+general_settings:
+  master_key: sk-local-admin-change-me
+```
+
+</Step>
+
+<Step n={2} title="Run it and call it like OpenAI">
+
+```bash
+ollama pull qwen2.5:0.5b && ollama pull llama3.2:1b
+docker run --rm -p 4000:4000 -v $(pwd)/config.yaml:/app/config.yaml \
+  ghcr.io/berriai/litellm:main-latest --config /app/config.yaml
+
+curl http://localhost:4000/v1/chat/completions \
+  -H "Authorization: Bearer sk-local-admin-change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"chat-small","messages":[{"role":"user","content":"ping"}]}'
+```
+
+</Step>
+
+<Step n={3} title="Test the fallback">
+
+Make `chat-small` fail (point its `api_base` at a wrong port, or stop the backend) and call it again. Which model answered? Check the response headers and the gateway logs.
+
+</Step>
+
+<Step n={4} title="Virtual keys with limits (needs Postgres)">
+
+Add a Postgres container, set `database_url` in `general_settings` (or the `DATABASE_URL` env var), restart, then:
+
+```bash
+curl -X POST http://localhost:4000/key/generate \
+  -H "Authorization: Bearer sk-local-admin-change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"models": ["chat-small"], "rpm_limit": 5, "tpm_limit": 2000, "max_budget": 1.0}'
+```
+
+Use the returned key and send requests in a loop until you hit a 429.
+
+</Step>
+
+<Hint>
+On Linux, `host.docker.internal` may not resolve; add `--add-host=host.docker.internal:host-gateway` to `docker run`, or run everything with `docker compose` on one network. Ollama must listen on all interfaces for containers to reach it (`OLLAMA_HOST=0.0.0.0`).
+</Hint>
+
+<Solution>
+
+With the backend broken, the gateway retries, then falls back to `chat-backup`; the response's `model` field and LiteLLM's logs show which deployment served it. With the virtual key, the 6th request within a minute (or the request that pushes past 2,000 tokens/min) returns HTTP 429 with a rate-limit message. The spend and usage per key appear via the `/key/info` and spend endpoints (and the admin UI if enabled). That's the whole pitch of a gateway: apps keep one URL and one SDK, and you control everything behind it.
+
+</Solution>
+
+</Lab>
+
+<Lab id="gateways-rag-infra-rag" title="Self-hosted RAG stack: TEI + Qdrant + your LLM" level="intermediate" time="60–90 min" env="Docker, Python, 4 GB free RAM. CPU is fine; the LLM can be Ollama or vLLM via your gateway">
+
+<Step n={1} title="Start the embedding server and the vector DB">
+
+```bash
+# Embeddings: check the TEI README for the latest CPU/GPU image tags
+docker run -d --name tei -p 8080:80 \
+  ghcr.io/huggingface/text-embeddings-inference:cpu-1.5 \
+  --model-id BAAI/bge-small-en-v1.5
+
+docker run -d --name qdrant -p 6333:6333 qdrant/qdrant
+
+curl localhost:8080/embed -X POST -H "Content-Type: application/json" \
+  -d '{"inputs": ["hello world"]}' | head -c 200
+```
+
+</Step>
+
+<Step n={2} title="Ingest some documents">
+
+```python
+# pip install qdrant-client requests
+import glob, requests
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, VectorParams, PointStruct
+
+def embed(texts):
+    return requests.post("http://localhost:8080/embed", json={"inputs": texts}).json()
+
+def chunks(text, size=800, overlap=100):
+    for i in range(0, len(text), size - overlap):
+        yield text[i:i + size]
+
+qc = QdrantClient("localhost", port=6333)
+qc.recreate_collection("docs", vectors_config=VectorParams(size=384, distance=Distance.COSINE))
+
+points, pid = [], 0
+for path in glob.glob("docs/*.md"):     # e.g. clone some project's docs folder
+    for c in chunks(open(path).read()):
+        points.append((pid, c, path)); pid += 1
+
+for i in range(0, len(points), 32):
+    batch = points[i:i + 32]
+    vecs = embed([c for _, c, _ in batch])
+    qc.upsert("docs", [PointStruct(id=p, vector=v, payload={"text": c, "source": s})
+                       for (p, c, s), v in zip(batch, vecs)])
+print("indexed", len(points), "chunks")
+```
+
+</Step>
+
+<Step n={3} title="Query, then generate through the gateway">
+
+```python
+from openai import OpenAI
+llm = OpenAI(base_url="http://localhost:4000/v1", api_key="sk-local-admin-change-me")
+
+q = "How do I configure X?"
+hits = qc.search("docs", query_vector=embed([q])[0], limit=4)
+context = "\n\n".join(h.payload["text"] for h in hits)
+resp = llm.chat.completions.create(model="chat-small", messages=[
+    {"role": "system", "content": "Answer only from the context. Cite sources."},
+    {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {q}"}])
+print(resp.choices[0].message.content)
+```
+
+</Step>
+
+<Step n={4} title="Measure the infra">
+
+Time each stage separately: embedding the query, vector search, and LLM TTFT. Then ingest 10× more data and measure again. Which part grows?
+
+</Step>
+
+<Hint>
+Newer qdrant-client versions prefer `query_points` over `search` and may warn about `recreate_collection`; both still work for this lab. If ingest is slow on CPU, batch more texts per `/embed` call and check TEI's max batch settings in its startup log.
+</Hint>
+
+<Solution>
+
+Typical CPU numbers: query embedding a few to tens of ms, Qdrant search ~1–5 ms for tens of thousands of vectors, and LLM TTFT dominating everything (hundreds of ms+). Growing the data 10× barely changes search latency (that's what the HNSW index is for) but increases ingest time linearly, which is dominated by embedding. Lessons: embedding throughput is the ingest bottleneck (put TEI on a GPU for big corpora), retrieval adds little latency if the index fits in memory, and stuffing more chunks into the prompt makes **prefill** (and TTFT) grow.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 16" title="tinyserve behind the gateway">
+
+To LiteLLM, your engine is just another OpenAI-compatible backend. Add it to the `config.yaml` from lab 1, next to Ollama:
+
+```yaml
+model_list:
+  - model_name: chat-tiny
+    litellm_params:
+      model: openai/HuggingFaceTB/SmolLM2-135M-Instruct   # "openai/" = speak the OpenAI API to api_base
+      api_base: http://host.docker.internal:8001/v1
+      api_key: os.environ/TINYSERVE_API_KEY             # matches tinyserve --api-key (module 18)
+  - model_name: chat-tiny
+    litellm_params:                                      # same name twice = load-balance across both
+      model: ollama/llama3.2:1b
+      api_base: http://host.docker.internal:11434
+
+router_settings:
+  routing_strategy: least-busy
+```
+
+```bash
+TINYSERVE_API_KEY=dev-key python -m tinyserve.server --port 8001 --host 0.0.0.0 \
+  --model HuggingFaceTB/SmolLM2-135M-Instruct --api-key dev-key
+```
+
+Experiments:
+
+1. **Gateway overhead.** Run `python -m tinyserve.bench` against tinyserve directly, then through the gateway (`--base-url http://localhost:4000/v1 --model chat-tiny --api-key <your LiteLLM key>`) at concurrency 1 and 16. How many milliseconds of TTFT does the hop add? Is it constant, or does it grow with load?
+2. **Failover.** Stop tinyserve mid-benchmark. Do requests drain to Ollama? How many fail before the gateway marks the backend unhealthy, and what's the setting that controls that?
+3. **Two tenants.** Give two LiteLLM virtual keys different token-per-minute budgets and hammer with both. Notice that the gateway enforces fairness *before* the engine sees anything. In module 10 you built fairness *inside* the engine. Which layer would you trust for a paying customer, and why?
+
+</Project>
+
+<Notebook id="gateways-rag-infra-notes" prompt="Gateway: what happened on fallback and on rate limit. RAG: embed / search / TTFT timings at 1× and 10× data:" />
+
+<Curiosity>
+
+- Swap pgvector in for Qdrant (`CREATE EXTENSION vector;` and an HNSW index with `vector_cosine_ops`). Same results? Same latency? What's the operational argument for each?
+- Your gateway counts tokens to enforce TPM. But each model has a different tokenizer. How could a limit of "10,000 tokens/min" mean different things on two backends?
+- Put a semantic cache in front of a support bot and ask "Can I return shoes bought in France?" then "Can I return shoes bought in Texas?". What similarity threshold would you trust?
+- Send a 20-turn conversation through round-robin vs a single sticky replica (vLLM metrics show prefix cache hits). How big is the difference in prefill tokens? (No GPU: run two `llama-server` replicas on CPU on different ports and compare the `timings` block in their responses, which reports how many prompt tokens were actually processed rather than reused from cache. On a CPU the difference shows up as seconds of TTFT.)
+
+</Curiosity>
+
+<Quiz
+  id="gateways-rag-infra"
+  questions={[
+    {
+      q: "Why rate-limit LLM traffic by tokens per minute and not only requests per minute?",
+      options: ["Tokens are easier to count", "Cost and GPU load scale with tokens; one huge request can cost as much as hundreds of small ones", "HTTP requires it", "It improves model accuracy"],
+      answer: 1,
+      explain: "RPM alone lets a single client with giant prompts eat the capacity."
+    },
+    {
+      q: "Why is round-robin load balancing weak for LLM servers?",
+      options: ["It's not supported by Kubernetes", "It ignores per-replica load and breaks prefix cache locality across turns of a conversation", "It encrypts traffic twice", "It only works for embeddings"],
+      answer: 1,
+      explain: "Load-aware and prefix-aware routing keep queues short and KV cache hits high."
+    },
+    {
+      q: "Roughly how much memory do raw float32 vectors take for 10M chunks with 1024 dims?",
+      options: ["~4 GB", "~41 GB", "~410 GB", "~4 TB"],
+      answer: 1,
+      explain: "10,000,000 × 1024 × 4 bytes ≈ 41 GB, before index overhead or vector quantization."
+    },
+    {
+      q: "You upgrade the embedding model but don't re-embed stored documents. What happens?",
+      options: ["Nothing; embeddings are universal", "Search quality collapses because queries and documents live in different vector spaces", "The vector DB auto-converts them", "Only latency changes"],
+      answer: 1,
+      explain: "Vectors from different models aren't comparable. Version your indexes with the embedding model."
+    },
+    {
+      q: "What's the main risk of a semantic response cache?",
+      options: ["It uses too much GPU", "It can return a cached answer to a question that is similar but materially different", "It breaks streaming", "It disables prefix caching"],
+      answer: 1,
+      explain: "Similarity isn't equivalence. Use exact caches by default; semantic caches only where wrong-but-close is acceptable."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "LiteLLM Proxy documentation", url: "https://docs.litellm.ai/docs/simple_proxy", type: "docs", note: "Config, virtual keys, budgets, fallbacks, routing strategies." },
+    { title: "Envoy AI Gateway", url: "https://aigateway.envoyproxy.io/", type: "docs", note: "Kubernetes Gateway API based alternative." },
+    { title: "Gateway API Inference Extension", url: "https://gateway-api-inference-extension.sigs.k8s.io/", type: "docs", note: "Load- and prefix-aware routing to model server pods." },
+    { title: "Hugging Face Text Embeddings Inference", url: "https://github.com/huggingface/text-embeddings-inference", type: "repo", note: "Fast embedding and reranker serving." },
+    { title: "pgvector", url: "https://github.com/pgvector/pgvector", type: "repo", note: "Vector search inside Postgres, HNSW and IVFFlat indexes." },
+    { title: "Qdrant documentation", url: "https://qdrant.tech/documentation/", type: "docs", note: "Collections, HNSW tuning, quantization, distributed mode." },
+    { title: "Efficient and robust ANN search using HNSW graphs", url: "https://arxiv.org/abs/1603.09320", type: "paper", note: "The index behind most vector databases." }
+  ]}
+/>

@@ -1,0 +1,146 @@
+## Why build an engine?
+
+You can run vLLM for a year and still not really know what happens when 50 people hit it at once. Build a small engine yourself and you will. **tinyserve** is a minimal LLM inference engine you write from scratch, a few hundred lines of Python and PyTorch at a time. It isn't a toy in the "fake" sense. It loads real model weights, serves real concurrent streaming requests over an OpenAI-compatible API, and uses the same core ideas as vLLM and SGLang:
+
+- an iteration-level scheduler with **continuous batching**
+- a **paged KV cache** with a block manager, **preemption** and **prefix caching**
+- **chunked prefill** and a token budget per step
+- a **streaming HTTP server** with Prometheus metrics
+- a **router**, **tensor parallelism** and **disaggregated prefill/decode**
+
+It runs on a laptop CPU or Apple Silicon with a 135M–1.5B model, and on a free Colab/Kaggle T4. It won't be as fast as vLLM, and **measuring why not** is one of the best lessons in the guide.
+
+<KeyIdea>
+Every module after 07 adds something to tinyserve or puts it under a new kind of stress. By the end you'll have built, profiled, scaled, deployed, monitored and secured an inference engine you understand line by line.
+</KeyIdea>
+
+## The arc
+
+| Module | What you add or do to tinyserve |
+|---|---|
+| [03 How inference works](/learn/how-llm-inference-works) | Warm-up: a naive generate loop vs one with a KV cache, on a real small model |
+| [07 Build an engine I](/learn/build-engine-core) | Minimal Llama forward pass, contiguous KV cache, static then **continuous batching**, streaming server, `bench.py` |
+| [08 Build an engine II](/learn/build-engine-memory) | **Paged KV cache**, block manager, preemption, chunked prefill, prefix caching. Race it against vLLM |
+| [09 GPU programming](/learn/gpu-programming-profiling) | Profile it, write a Triton kernel for it, capture decode in **CUDA graphs** |
+| [10 Scheduling & load balancing](/learn/scheduling-load-balancing) | Priority and fair-share scheduling, admission control, and a **router** across replicas |
+| [11 Multi-GPU](/learn/multi-gpu) | **Tensor parallelism** with `torch.distributed` |
+| [12 Distributed inference](/learn/distributed-inference-networking) | **Disaggregated prefill/decode**: ship the KV cache over the network, and measure what that costs |
+| [13 Kubernetes](/learn/kubernetes-gpus) | Containerize it and autoscale on its queue length |
+| [14 GPU sharing](/learn/gpu-sharing-virtualization) | Two tenants on one GPU: measure the noisy neighbour |
+| [15 Observability](/learn/observability) | `/metrics` with vLLM-style metrics, Grafana dashboards |
+| [16 Gateways](/learn/gateways-rag-infra) | Put it behind LiteLLM next to Ollama and vLLM |
+| [17 Cost](/learn/cost-capacity) | $/1M tokens: tinyserve vs vLLM on the same hardware |
+| [18 Security](/learn/security-reliability) | API keys, limits, timeouts. Then attack it |
+| [19 Fine-tuning](/learn/finetuning-training-infra) | Serve your own LoRA adapter |
+| [20 Capstone](/learn/capstone) | tinyserve is one backend of your platform |
+
+## Architecture
+
+```text
+             HTTP clients (curl, bench.py, the router, LiteLLM)
+                                │  POST /v1/chat/completions  (stream=true)
+                                ▼
+┌──────────────────────────── server.py (FastAPI, asyncio) ───────────────────────────┐
+│  tokenize + chat template → add_request() → per-request asyncio.Queue → SSE stream │
+└────────────────────────────────────┬────────────────────────────────────────────────┘
+                                     │ thread-safe request queue
+                                     ▼
+┌───────────────────────────── engine.py (background loop) ───────────────────────────┐
+│ while True:                                                                         │
+│   out = scheduler.schedule()       # who runs this step? prefill chunks + decodes   │
+│   logits = model.forward(batch, kv_cache)                                           │
+│   tokens = sampler(logits)                                                          │
+│   update sequences, free finished, push tokens to their queues                      │
+├───────────────┬───────────────────────┬──────────────────────────┬──────────────────┤
+│ scheduler.py  │ block_manager.py      │ kv_cache.py              │ model.py         │
+│ waiting/      │ block tables, free    │ K/V tensors: contiguous  │ Llama-family     │
+│ running/      │ list, ref counts,     │ (07) or a paged block    │ forward: RMSNorm,│
+│ preempted     │ prefix hash cache     │ pool (08)                │ RoPE, GQA, SwiGLU│
+└───────────────┴───────────────────────┴──────────────────────────┴──────────────────┘
+```
+
+## The contract
+
+Your version can differ. These are the names the lessons use, so the lessons stay consistent with each other.
+
+```text
+tinyserve/
+  pyproject.toml           # torch, safetensors, huggingface_hub, transformers (tokenizer + chat template only),
+                           # fastapi, uvicorn, httpx, numpy
+  tinyserve/
+    config.py              # ModelConfig parsed from the model's config.json
+    loader.py              # download + load safetensors into model.py's modules
+    model.py               # forward(tokens, positions, kv_view) -> logits. No transformers model code.
+    sampling.py            # greedy, temperature, top-p
+    stages/                # standalone learning scripts (module 07)
+      s0_naive.py          #   recompute the whole sequence every token
+      s1_kvcache.py        #   one sequence with a KV cache
+      s2_static_batch.py   #   padded static batching
+    sequence.py            # Sequence: id, prompt/output tokens, status, block_table, params, timestamps
+    kv_cache.py            # ContiguousKVCache (07), PagedKVCache (08)
+    block_manager.py       # BlockManager(num_blocks, block_size): can_allocate, allocate, append_slot,
+                           # free, ref counts, prefix caching (08)
+    scheduler.py           # Scheduler.schedule() -> SchedulerOutput(prefills, decodes, preempted)
+    engine.py              # LLMEngine.add_request / step / has_unfinished; AsyncEngine for the server
+    server.py              # /v1/completions, /v1/chat/completions (SSE streaming), /v1/models, /health, /metrics
+    metrics.py             # tinyserve:* Prometheus metrics (module 15)
+    bench.py               # load generator for ANY OpenAI-compatible server (tinyserve, vLLM, Ollama)
+    router.py              # round_robin | least_outstanding | prefix_affinity (module 10)
+    profiling.py           # torch.profiler helpers (module 09)
+    kernels/               # Triton kernels + a CUDA C example (module 09)
+    tp.py                  # tensor-parallel layers over torch.distributed (module 11)
+    disagg/                # prefill worker, decode worker, KV transfer (module 12)
+  tests/
+```
+
+**Server flags** (named after vLLM's so the skills transfer):
+
+```bash
+python -m tinyserve.server \
+  --model HuggingFaceTB/SmolLM2-135M-Instruct \  # any Llama-architecture model: SmolLM2, Llama 3.2, Qwen2.5
+  --port 8000 \
+  --device auto \                 # cuda > mps > cpu
+  --max-num-seqs 16 \             # max sequences running at once
+  --max-num-batched-tokens 512 \  # token budget per step (chunked prefill)
+  --block-size 16 \               # tokens per KV block (paged mode)
+  --num-kv-blocks auto \          # or a number: shrink it to force preemption
+  --scheduler fcfs \              # fcfs | priority | fair
+  --enable-prefix-caching
+```
+
+**Metrics** (module 15) mirror vLLM's, prefixed `tinyserve:`: `num_requests_running`, `num_requests_waiting`, `kv_cache_usage_perc`, `num_preemptions_total`, `prompt_tokens_total`, `generation_tokens_total`, and histograms `time_to_first_token_seconds`, `inter_token_latency_seconds`, `e2e_request_latency_seconds`.
+
+**Benchmark** (the same tool works against vLLM and Ollama):
+
+```bash
+python -m tinyserve.bench --base-url http://localhost:8000/v1 --model <name> \
+  --num-prompts 200 --concurrency 16 --input-len 256 --output-len 128 --json results.json
+```
+
+## Hardware
+
+| You have | Model to use | What to expect |
+|---|---|---|
+| Laptop CPU (8+ GB RAM) | `HuggingFaceTB/SmolLM2-135M-Instruct` | Everything works. Tens of tokens/s. Concurrency effects are clearly visible |
+| Apple Silicon (`mps`) | SmolLM2-360M or Qwen2.5-0.5B-Instruct | Faster. Good for profiling exercises |
+| Colab/Kaggle T4 (free) | Qwen2.5-0.5B/1.5B-Instruct, `float16` | Real GPU behaviour: CUDA graphs, Triton, Nsight |
+| Rented 24 GB+ GPU | Llama-3.2-1B/3B-Instruct | Fair comparison against vLLM on the same card |
+
+<Callout type="tip" title="Rules of the project">
+
+1. **Build your own copy** in your own repo. Read the lesson code, then type it rather than pasting it. Look at the reference solutions only when you're stuck.
+2. **Keep a `RESULTS.md`.** Every stage ends with a benchmark. Write down the numbers, then explain them.
+3. **Correctness first.** Your output must match a reference (Hugging Face `generate`, greedy decoding) token for token before you optimize anything. Keep that test running forever.
+4. **Commit per stage** (`git tag stage-07-continuous-batching`). Being able to go back is how you debug performance regressions.
+
+</Callout>
+
+<GoDeeper
+  links={[
+    { title: "vLLM: Efficient Memory Management for LLM Serving with PagedAttention", url: "https://arxiv.org/abs/2309.06180", type: "paper", note: "The design tinyserve's paged KV cache follows." },
+    { title: "Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI '22)", url: "https://www.usenix.org/conference/osdi22/presentation/yu", type: "paper", note: "Where iteration-level scheduling (continuous batching) comes from." },
+    { title: "nano-vllm", url: "https://github.com/GeeeekExplorer/nano-vllm", type: "repo", note: "A compact vLLM re-implementation, about 1,200 lines. Compare it with yours after module 08." },
+    { title: "vLLM source: the v1 engine core and scheduler", url: "https://github.com/vllm-project/vllm/tree/main/vllm/v1", type: "repo", note: "The production version of everything you build." },
+    { title: "SGLang: Efficient Execution of Structured Language Model Programs (RadixAttention)", url: "https://arxiv.org/abs/2312.07104", type: "paper", note: "A different take on prefix caching." }
+  ]}
+/>

@@ -1,0 +1,382 @@
+## The whole thing in 30 seconds
+
+An LLM is a function: give it a list of token IDs, it returns a probability for every possible next token. To generate text you call it in a loop:
+
+```text
+tokens = tokenize("The capital of France is")
+repeat:
+    probs  = model(tokens)          # one forward pass
+    next   = sample(probs[-1])      # pick a token
+    tokens = tokens + [next]
+    stream(next) to the user
+until next == END or hit max_tokens
+```
+
+Everything in this module, and most of inference infra, is about making that loop cheap: fitting more of them on one GPU, and running each iteration faster.
+
+## Tokens: the unit of everything
+
+Models don't see characters or words. A **tokenizer** (usually BPE) splits text into sub-word pieces from a fixed vocabulary of ~32k–256k entries.
+
+- English averages **~4 characters, or ~0.75 words, per token**. Code and non-English languages often use more tokens per word.
+- Prices, rate limits, context windows and throughput are all measured in tokens.
+- Each model has its own tokenizer. "1,000 tokens" for Llama and for Qwen are not the same text.
+
+Chat models also wrap messages in a **chat template**: special tokens like `<|start_header_id|>user<|end_header_id|>` that mark roles. Serving engines apply it for you from `tokenizer_config.json`. Getting the template wrong is a classic cause of "the self-hosted model is dumber than the API".
+
+## One forward pass
+
+For a decoder-only transformer (Llama, Qwen, Mistral, Gemma...):
+
+1. **Embed** each token ID into a vector of size `hidden` (e.g. 4096).
+2. Pass through **N identical layers** (e.g. 32). Each layer has:
+   - **Attention**: each token builds a *query*, *key* and *value* vector. A token's query is compared with the keys of all earlier tokens to decide which values to mix in.
+   - **MLP**: two or three big matrix multiplies applied to each token independently. Most of the parameters live here.
+3. **Unembed** the last vector into a score for each vocabulary entry (the "logits").
+
+Rule of thumb: a forward pass costs about **2 × parameters FLOPs per token**. An 8B model does ~16 GFLOPs per token.
+
+## Prefill vs decode
+
+The loop has two very different phases.
+
+| | Prefill | Decode |
+|---|---|---|
+| When | Once, at the start of a request | Once per generated token |
+| Tokens processed | The whole prompt in parallel (e.g. 2,000) | 1 per sequence |
+| Shape of the math | matrix × matrix | matrix × vector |
+| Bottleneck | **Compute** (FLOPs) | **Memory bandwidth** (reading weights + KV cache) |
+| User-facing metric | **TTFT**: time to first token | **TPOT / ITL**: time per output token, inter-token latency |
+
+Remember the ridge point from module 02. In prefill, each weight read from memory is used for thousands of tokens, so intensity is high. In decode, each weight is used once per sequence, so intensity is roughly equal to the batch size.
+
+<KeyIdea>
+Prefill is a compute problem. Decode is a memory-bandwidth problem. Almost every serving optimization targets one of the two.
+</KeyIdea>
+
+## The KV cache
+
+During decode, the new token's query must attend to the keys and values of **every previous token**. Recomputing them each step would make generation quadratic. Instead, the engine stores them: the **KV cache**.
+
+Size per token:
+
+```text
+KV bytes per token = 2 (K and V) × layers × kv_heads × head_dim × bytes_per_value
+```
+
+For Llama 3.1 8B (32 layers, 8 KV heads, head_dim 128, BF16):
+
+```text
+2 × 32 × 8 × 128 × 2 bytes = 131,072 bytes = 128 KiB per token
+```
+
+So one sequence at 8k context needs **1 GiB** of KV cache, and 32 such users need **32 GiB**, twice the size of the model weights. **The KV cache, not the weights, is usually what limits how many users one GPU can serve.**
+
+### GQA: why `kv_heads` is small
+
+Older models had one K/V head per query head (32 for a 7B). Modern models use **grouped-query attention (GQA)**: many query heads share a few K/V heads (8 for Llama 3, 4 for Qwen2.5 7B). That cuts the KV cache 4–8× at almost no quality cost. It's an architecture choice made for *inference infra*. Some models go further with MLA (DeepSeek) or sliding-window attention (Gemma, Mistral).
+
+<Callout type="info" title="Predict first">
+How many 8k-token conversations can Llama 3.1 8B in BF16 hold on a single 24 GB L4? Weights are ~16 GB. Write a number, then check with the calculator. Then switch to Qwen2.5 7B (4 KV heads) and to FP8 KV cache.
+</Callout>
+
+<VramCalculator defaultModel="llama-8b" defaultGpu="l4" />
+
+## Putting numbers on decode speed
+
+Each decode step must read:
+
+- all the **weights** once (shared by every sequence in the batch), plus
+- the **KV cache** of every sequence in the batch.
+
+```text
+step_time ≈ (weight_bytes + batch × context × kv_bytes_per_token) / bandwidth
+tokens/s per user ≈ 1 / step_time
+total tokens/s    ≈ batch / step_time
+```
+
+At small batch the weights dominate, so adding users is almost free: total throughput scales nearly linearly. At large batch and long context, KV reads dominate and every extra user slows everyone down.
+
+<DecodeSpeedSim />
+
+Try: Llama 8B on an L4, batch 1, then batch 32. Then increase context to 32k at batch 32. Watch per-user speed collapse once KV traffic outgrows the weights.
+
+<PyRunner
+  title="Exercise: a toy decoder with and without a KV cache"
+  packages={["numpy"]}
+  code={`import numpy as np, time
+np.random.seed(0)
+d, layers, vocab = 64, 4, 100
+W = [dict(q=np.random.randn(d, d)/8, k=np.random.randn(d, d)/8,
+          v=np.random.randn(d, d)/8, mlp=np.random.randn(d, d)/8) for _ in range(layers)]
+emb = np.random.randn(vocab, d)
+
+def attend(q, K, V):
+    s = K @ q / np.sqrt(d)
+    w = np.exp(s - s.max()); w /= w.sum()
+    return w @ V
+
+def step_no_cache(tokens):
+    # recompute K and V for every token, every step: O(n) work per layer per step
+    x = emb[tokens]
+    flops = 0
+    for L in W:
+        K, V = x @ L["k"], x @ L["v"]
+        flops += 2 * 2 * len(tokens) * d * d
+        q = x[-1] @ L["q"]
+        x = x.copy(); x[-1] = x[-1] + attend(q, K, V)
+        x[-1] = x[-1] + np.tanh(x[-1] @ L["mlp"])
+    return int(np.argmax(x[-1] @ emb.T)) % vocab, flops
+
+def step_cached(tok, cache):
+    # only the new token's K and V are computed and appended
+    h = emb[tok]
+    flops = 0
+    for i, L in enumerate(W):
+        cache[i]["K"].append(h @ L["k"]); cache[i]["V"].append(h @ L["v"])
+        flops += 2 * 2 * d * d
+        h = h + attend(h @ L["q"], np.array(cache[i]["K"]), np.array(cache[i]["V"]))
+        h = h + np.tanh(h @ L["mlp"])
+    return int(np.argmax(h @ emb.T)) % vocab, flops
+
+for n_gen in [32, 128, 512]:
+    toks, total = [1, 2, 3], 0
+    for _ in range(n_gen):
+        t, f = step_no_cache(toks); toks.append(t); total += f
+    cache = [dict(K=[], V=[]) for _ in range(layers)]
+    total_c = 0
+    for t in [1, 2, 3]:
+        nxt, f = step_cached(t, cache); total_c += f
+    for _ in range(n_gen - 1):
+        nxt, f = step_cached(nxt, cache); total_c += f
+    print(f"generate {n_gen:4} tokens: K/V FLOPs without cache {total:>12,}  with cache {total_c:>10,}  ratio {total/total_c:5.1f}x")
+
+# Questions:
+# 1. How does the ratio grow with the number of generated tokens? Why?
+# 2. The cache trades compute for memory. How many floats does it hold after 512 tokens?
+#    Scale that up to 32 layers, 8 heads x 128 dims, bf16. Does it match the formula above?
+`}
+/>
+
+## Sampling, briefly
+
+The model outputs logits. The **sampler** turns them into a token: `temperature` (flatten or sharpen), `top_p` / `top_k` (cut the tail), repetition penalties, and **structured output** (constrain tokens to valid JSON or a grammar). Sampling is cheap compared to the forward pass, but structured output can become a CPU bottleneck at high throughput, which is why engines invest in fast grammar backends.
+
+## The metrics you'll use from now on
+
+- **TTFT** (time to first token): queueing + prefill. Users feel this as "is it thinking?".
+- **TPOT / ITL** (time per output token / inter-token latency): decode speed. Under ~50 ms (20+ tokens/s) reads as fluent.
+- **E2E latency** ≈ TTFT + output_tokens × TPOT.
+- **Throughput**: total output tokens/s across all users. This is what you pay for.
+- **Goodput**: throughput counting only requests that met your latency SLO. The honest version.
+
+<Lab id="how-llm-inference-works-tokens" title="Count tokens like an infra engineer" level="beginner" time="20 min" env="laptop, Python, no GPU">
+
+<Step n={1} title="Tokenize some text">
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install transformers
+```
+
+```python
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")   # ungated
+for text in ["Hello world", "Kubernetes autoscaling", "नमस्ते दुनिया",
+             "def f(x):\n    return x**2", "1234567890"]:
+    ids = tok(text)["input_ids"]
+    print(len(text), "chars ->", len(ids), "tokens:", tok.convert_ids_to_tokens(ids))
+```
+
+</Step>
+
+<Step n={2} title="See the chat template">
+
+```python
+msgs = [{"role": "system", "content": "You are terse."},
+        {"role": "user", "content": "What is a KV cache?"}]
+print(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+```
+
+How many tokens does the template itself add?
+
+</Step>
+
+<Step n={3} title="Compute a ratio">
+
+Take a real document you care about (a README, a log file, a support ticket). Compute chars per token. You'll use this to convert "requests per day" into "tokens per second" in module 17.
+
+</Step>
+
+<Solution>
+
+English prose is ~4 chars/token; code is often 3–3.5; Hindi and other non-Latin scripts can be 1–2 chars/token, meaning the same content costs 2–4× more tokens. The chat template adds a fixed overhead (often 10–30 tokens) per message: negligible for long prompts, significant for many tiny requests.
+
+</Solution>
+
+</Lab>
+
+<Lab id="how-llm-inference-works-prefill-decode" title="Measure prefill vs decode on a real GPU" level="intermediate" time="40 min" env="NVIDIA GPU (Colab T4 works) + transformers + torch">
+
+<NoGpu title="Same experiment on CPU / Apple Silicon, or with llama-bench">
+
+**Option 1: free T4.** Run the code unchanged in Colab or Kaggle.
+
+**Option 2: this script on your laptop.** Swap the device and use a tiny model so it finishes quickly:
+
+- `device_map="cpu"` and `torch_dtype=torch.float32` (or `device_map="mps"` with `torch.float16` on a Mac)
+- `ids = torch.randint(..., device="cpu")` and `.to("cpu")` instead of `"cuda"`
+- remove the `torch.cuda.synchronize()` calls (on a Mac use `torch.mps.synchronize()`)
+- prompt sizes `[16, 128, 512, 1024]` and `max_new_tokens=64`, or use `HuggingFaceTB/SmolLM2-135M-Instruct`
+
+**Option 3: llama.cpp does this measurement for you.** `llama-bench` reports **pp** (prompt processing = prefill) and **tg** (token generation = decode) separately:
+
+```bash
+llama-bench -m qwen2.5-0.5b-instruct-q8_0.gguf -p 128,512,2048 -n 128
+```
+
+**What to observe:** pp tokens/s should be several times higher than tg tokens/s, even on a CPU. That gap is compute-bound prefill vs memory-bound decode, the whole point of this lab. The absolute numbers will be 10–50× lower than on a GPU.
+
+</NoGpu>
+
+<Step n={1} title="Load a small model">
+
+```python
+import torch, time
+from transformers import AutoTokenizer, AutoModelForCausalLM
+name = "Qwen/Qwen2.5-0.5B-Instruct"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float16, device_map="cuda")
+```
+
+</Step>
+
+<Step n={2} title="Time TTFT as prompt length grows">
+
+```python
+def ttft(n_tokens):
+    ids = torch.randint(100, 10000, (1, n_tokens), device="cuda")
+    torch.cuda.synchronize(); t = time.perf_counter()
+    with torch.no_grad(): model(ids)
+    torch.cuda.synchronize(); return time.perf_counter() - t
+
+for n in [16, 128, 512, 2048, 8192]:
+    ttft(n)  # warm-up
+    print(n, f"{ttft(n)*1000:.1f} ms")
+```
+
+</Step>
+
+<Step n={3} title="Time decode speed, with and without cache">
+
+```python
+ids = tok("Write a long story about GPUs.", return_tensors="pt").to("cuda")
+for use_cache in [True, False]:
+    torch.cuda.synchronize(); t = time.perf_counter()
+    out = model.generate(**ids, max_new_tokens=256, min_new_tokens=256, do_sample=False, use_cache=use_cache)
+    torch.cuda.synchronize(); dt = time.perf_counter() - t
+    print("use_cache", use_cache, f"{256/dt:.1f} tok/s")
+```
+
+</Step>
+
+<Step n={4} title="Explain the numbers">
+
+- Is TTFT linear in prompt length? Where does it bend?
+- How many tokens/s does prefill process vs decode? (prompt_tokens / TTFT vs decode tok/s)
+- How much does disabling the cache hurt?
+
+</Step>
+
+<Hint>
+For a 0.5B model, even decode isn't bandwidth-limited on a big GPU: Python and kernel-launch overhead dominate (HF `generate` is not an optimized server). That's a lesson too: real engines use CUDA graphs and fused kernels to remove that overhead. Compare with vLLM in module 04.
+</Hint>
+
+<Solution>
+
+Typical shape: TTFT is nearly flat for short prompts (overhead-bound), then grows roughly linearly once the GPU is saturated, and super-linearly for very long prompts as attention's quadratic cost shows up. Prefill processes thousands of tokens per second while decode does tens to low hundreds: a 10–100× gap, which is exactly the compute-bound vs memory-bound difference. Disabling the cache makes each step re-process the full sequence, so speed drops and keeps dropping as the output gets longer.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 03 · warm-up" title="Feel the KV cache on a real model">
+
+The running project starts here. **tinyserve** is the small inference engine you'll build properly in [module 07](/learn/build-engine-core). For now, use two scripts from its reference implementation (`tinyserve/` in this guide's repo) to see the KV cache with your own eyes.
+
+```bash
+cd tinyserve
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install -e ".[dev]"
+
+# Stage 0: recompute the WHOLE sequence for every new token
+python -m tinyserve.stages.s0_naive --max-tokens 256
+# Stage 1: keep K and V for past tokens, compute only the new one
+python -m tinyserve.stages.s1_kvcache --max-tokens 256
+```
+
+**Predict first:** with no cache, the work per token grows with the sequence length. What shape will per-token time have in stage 0, and in stage 1? Roughly how much faster will 256 tokens be?
+
+Reference numbers (Apple M4 CPU, SmolLM2-135M, float32): stage 0 took **13.2 s**, with per-token time climbing from ~20 ms to ~89 ms. Stage 1 took **~3.0 s** at a flat ~11.7 ms per token.
+
+Then check the formula from this module on that model: 30 layers × 3 KV heads × head_dim 64 × 2 (K and V) × 4 bytes = **45 KiB per token** in fp32. How many tokens of KV cache fit in 1 GB? Keep the number: in module 08 you'll size tinyserve's block pool with it.
+
+</Project>
+
+<Notebook id="how-llm-inference-works-notes" prompt="TTFT by prompt length, decode tok/s with and without cache, chars/token for your documents:" />
+
+<Curiosity>
+
+- Why does the KV cache grow linearly with context, but attention compute in prefill grows quadratically? What does that imply for 128k-context requests?
+- Two users send prompts that share the same 2,000-token system prompt. Does the engine need to compute that KV cache twice? (Look up "prefix caching" before module 06.)
+- If decode is memory-bound, could you generate several tokens per forward pass to use the idle compute? (Look up "speculative decoding".)
+- Look at `config.json` for a model you like. Find `num_hidden_layers`, `num_key_value_heads`, and `head_dim` (or `hidden_size / num_attention_heads`). Compute its KV bytes per token by hand.
+
+</Curiosity>
+
+<Quiz
+  id="how-llm-inference-works"
+  questions={[
+    {
+      q: "Which phase determines time-to-first-token (ignoring queueing)?",
+      options: ["Decode", "Prefill", "Sampling", "Tokenization"],
+      answer: 1,
+      explain: "The whole prompt is processed in prefill before the first output token can be produced."
+    },
+    {
+      q: "KV cache per token for a model with 40 layers, 8 KV heads, head_dim 128, in BF16?",
+      options: ["80 KiB", "160 KiB", "320 KiB", "40 KiB"],
+      answer: 1,
+      explain: "2 × 40 × 8 × 128 × 2 bytes = 163,840 bytes = 160 KiB."
+    },
+    {
+      q: "Why does batching many users barely slow down each user at small batch sizes?",
+      options: ["The GPU has more cores than needed", "Weight reads are shared by the whole batch, and they dominate step time", "The KV cache is shared between users", "Batching skips the MLP"],
+      answer: 1,
+      explain: "Decode is bound by reading weights; reading them once for 16 users costs about the same as for 1."
+    },
+    {
+      q: "Grouped-query attention mainly helps inference by…",
+      options: ["Reducing the number of layers", "Shrinking the KV cache", "Making the tokenizer faster", "Reducing prefill FLOPs by 8×"],
+      answer: 1,
+      explain: "Fewer K/V heads means fewer bytes stored and read per token."
+    },
+    {
+      q: "A user complains your self-hosted model gives weird, rambling answers but the same weights are fine elsewhere. A prime suspect is…",
+      options: ["The GPU model", "A wrong or missing chat template", "Too much VRAM", "The KV cache precision"],
+      answer: 1,
+      explain: "Chat models expect specific role tokens. Without them, they behave like base models."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "The Illustrated Transformer (Jay Alammar)", url: "https://jalammar.github.io/illustrated-transformer/", type: "blog", note: "Visual intuition for attention, if you want it." },
+    { title: "Transformer Inference Arithmetic (kipply)", url: "https://kipp.ly/transformer-inference-arithmetic/", type: "blog", note: "The napkin math of inference, in depth. Highly recommended." },
+    { title: "LLM Inference Performance Engineering: Best Practices (Databricks)", url: "https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices", type: "blog", note: "TTFT, TPOT, memory-bandwidth utilization, batching." },
+    { title: "GQA paper (Ainslie et al., 2023)", url: "https://arxiv.org/abs/2305.13245", type: "paper", note: "Why modern models have few KV heads." },
+    { title: "Andrej Karpathy: Let's build the GPT tokenizer", url: "https://www.youtube.com/watch?v=zduSFxRajkE", type: "video", note: "Everything about BPE, built from scratch." },
+    { title: "Hugging Face: chat templates", url: "https://huggingface.co/docs/transformers/main/en/chat_templating", type: "docs", note: "How role tokens are applied, and how to debug them." }
+  ]}
+/>

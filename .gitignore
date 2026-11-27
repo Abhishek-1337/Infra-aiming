@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# tinyserve python
+tinyserve/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

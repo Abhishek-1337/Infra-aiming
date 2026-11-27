@@ -1,0 +1,470 @@
+## What you'll build
+
+In modules 03–06 you *used* inference engines. Now you write one. By the end of this module, **tinyserve** will:
+
+- load real model weights into a forward pass you wrote yourself (no `transformers` model code)
+- keep a KV cache, so each new token costs about the same no matter how long the text is
+- run many requests in one forward pass, with requests joining and leaving at every step (**continuous batching**)
+- stream tokens to many concurrent HTTP clients through an OpenAI-compatible API
+- come with a load generator that measures TTFT, inter-token latency and throughput, against tinyserve *or* vLLM
+
+Module 08 then replaces the simple KV cache with a paged one, plus preemption, chunked prefill and prefix caching.
+
+<KeyIdea>
+An inference engine is a loop: **pick who runs → run one forward pass for all of them → hand out tokens → repeat.** Everything clever in vLLM lives in "pick who runs" and in how the KV cache memory is managed.
+</KeyIdea>
+
+The [project page](/project) has the full design and the file layout. The reference implementation is in `tinyserve/` in this guide's repository. Every number below was measured with it on an Apple M4 laptop **CPU** with `HuggingFaceTB/SmolLM2-135M-Instruct` in float32 (labelled "M4 CPU"). Yours will differ, and the *shape* of each result is what matters.
+
+<Project stage="setup" title="Create your repo">
+
+```bash
+mkdir tinyserve && cd tinyserve && git init
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install torch safetensors huggingface_hub transformers fastapi uvicorn httpx numpy pytest
+mkdir -p tinyserve/stages tests && touch tinyserve/__init__.py tinyserve/stages/__init__.py
+```
+
+Use `transformers` only for the **tokenizer** and the chat template, plus as the reference in your tests. The model code is yours.
+
+On Colab or Kaggle the same commands work without `uv`: `pip install ...`, and the device becomes `cuda` (T4, float16).
+
+</Project>
+
+## Step 1: the naive loop
+
+The simplest possible generator: feed the whole sequence in, take the last position's logits, append the argmax, repeat.
+
+```python
+tokens = torch.tensor([prompt_ids])
+for _ in range(max_tokens):
+    logits, _ = model.forward_simple(tokens)      # the ENTIRE sequence, every time
+    nxt = logits[0, -1].argmax()
+    tokens = torch.cat([tokens, nxt.view(1, 1)], dim=1)
+```
+
+It's correct, and it's quadratic: token *n* re-processes all *n* previous tokens.
+
+**M4 CPU, 256 new tokens:** 13.2 s in total. Per-token time climbs from about 20 ms to 89 ms as the sequence grows.
+
+## Step 2: add a KV cache
+
+In every layer, attention needs the keys and values of *all previous tokens*. They never change once computed, so store them:
+
+```python
+logits, past = model.forward_simple(prompt)           # prefill: whole prompt once, fills past
+out = [int(logits[0, -1].argmax())]
+for _ in range(max_tokens - 1):
+    x = torch.tensor([[out[-1]]])                      # ONE new token
+    logits, past = model.forward_simple(x, past=past)  # attends to cached K/V, appends its own
+    out.append(int(logits[0, -1].argmax()))
+```
+
+Inside the attention layer, the only change is two `torch.cat`s:
+
+```python
+if past is not None:
+    k = torch.cat([past[0], k], dim=2)   # [B, kv_heads, cached + new, head_dim]
+    v = torch.cat([past[1], v], dim=2)
+```
+
+**M4 CPU, 256 tokens:** a flat 11.7 ms per token, about 3.0 s in total (**4.4× faster** than step 1). The script also prints the cache size: **45.0 KiB per token**. Check it against the module 03 formula: 2 (K and V) × 30 layers × 3 KV heads × 64 head dim × 4 bytes = 46,080 bytes. The formula on paper matches the bytes in RAM.
+
+## Step 3: the forward pass, written by you
+
+To control the KV cache layout (which you need for batching and for paging in module 08), you need your own model code. A Llama-family decoder is about 150 lines. Name your modules exactly like Hugging Face's so the checkpoint loads 1:1:
+
+```python
+class Attention(nn.Module):           # model.layers.N.self_attn
+    def __init__(self, cfg, layer_idx):
+        super().__init__()
+        self.q_proj = nn.Linear(cfg.hidden_size, cfg.num_heads * cfg.head_dim, bias=cfg.qkv_bias)
+        self.k_proj = nn.Linear(cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim, bias=cfg.qkv_bias)
+        self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim, bias=cfg.qkv_bias)
+        self.o_proj = nn.Linear(cfg.num_heads * cfg.head_dim, cfg.hidden_size, bias=False)
+
+class MLP(nn.Module):                  # model.layers.N.mlp  (SwiGLU)
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+class RMSNorm(nn.Module):
+    def forward(self, x):
+        x32 = x.float()
+        return self.weight * (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype)
+```
+
+Each decoder layer is `h = h + attn(norm1(h))`, then `h = h + mlp(norm2(h))`. The rest of the model:
+
+- **RoPE.** Rotate the halves of q and k by angles `position × inv_freq`, where `inv_freq = 1 / theta^(2i/d)`. Llama 3.1+ rescales the low frequencies (`rope_scaling.rope_type == "llama3"`). Handle it, or refuse such models loudly.
+- **GQA (grouped-query attention).** 9 query heads share 3 KV heads, so `repeat_interleave` K/V by 3 before attention. This is why the KV cache is 3× smaller than the query projection suggests.
+- **Tied embeddings.** SmolLM2 has no `lm_head.weight` in the checkpoint; it reuses `embed_tokens.weight`.
+
+Load the weights with `safetensors.torch.load_file`, build the model on the `meta` device, and `load_state_dict(..., assign=True)`, so no memory is wasted on random initialisation.
+
+<Callout type="warn" title="Test correctness before speed. Always.">
+Your greedy output must equal Hugging Face's `generate` **token for token**. If it doesn't, every benchmark you run later is measuring a broken engine. With float32 on CPU, the reference implementation's logits match HF's with a max difference of 0.0. Write this test now and keep it running for the rest of the project.
+</Callout>
+
+```python
+def test_matches_hf(engine, hf_model, tok):
+    for p in PROMPTS:
+        ids = tok(p)["input_ids"]
+        ref = hf_model.generate(torch.tensor([ids]), max_new_tokens=32, do_sample=False)[0, len(ids):].tolist()
+        assert engine.generate([ids], SamplingParams(max_tokens=32))[0] == ref
+```
+
+## Step 4: static batching
+
+A decode step on one sequence is a matrix × vector product, which is memory-bound (module 02). Batching B sequences turns it into a matrix × matrix product for almost the same memory traffic. The classic way is to **left-pad** the prompts to one length and decode them together:
+
+```python
+ids[b, L - len(p):] = p                 # left-pad
+valid[b, L - len(p):] = True
+positions = valid.cumsum(-1) - 1        # each row's real tokens start at position 0
+mask = causal & valid[:, None, :]       # never attend to padding
+```
+
+**M4 CPU, 64 tokens:** batch 1 gives 90 tok/s, batch 8 gives **355 tok/s in total** but only 44 tok/s per sequence. Throughput went up about 4×, and each user got about 2× slower. That trade-off never goes away.
+
+Static batching has two problems:
+
+1. **Everyone waits for the longest.** A request that wants 8 tokens sits in its slot until the 256-token one finishes.
+2. **Nobody can join.** New requests wait until the whole batch is done.
+
+Before the next section, predict how much throughput static batching wastes when output lengths vary a lot. Then use the simulator.
+
+<BatchingSim />
+
+## Step 5: continuous batching
+
+The fix (Orca, OSDI '22) is to **schedule per step, not per batch.** Each iteration:
+
+1. Finished sequences leave, and their memory is freed.
+2. Waiting sequences join, if there's a free seat and memory.
+3. One forward pass runs over *every* running sequence. Newcomers run their prompt (prefill) in the **same pass** as everyone else's single decode token.
+
+This needs two things the padded batch can't give you.
+
+### Packed batches
+
+Different sequences contribute different numbers of tokens to a step: 300 prompt tokens for a newcomer, 1 for each decoding sequence. Padding everything to 300 would waste most of the compute. Instead, **pack** all new tokens into one flat `[T]` tensor, and keep metadata that says which tokens belong to whom:
+
+```text
+step tokens  = [ p p p p p p p | d | d | d ]   T = 10
+belongs to     seq A (prefill)   B   C   D
+positions      0 1 2 3 4 5 6    41  17  88
+```
+
+The linear layers (most of the FLOPs) don't care about sequence boundaries: they run on `[T, hidden]`. Only attention needs to know which keys each query may see.
+
+### A slot pool for K/V
+
+Give the whole cache one big tensor per layer, `k_cache[layer]` of shape `[num_slots, kv_heads, head_dim]`. Every token's K/V lives in exactly one **slot**. In this module each running sequence reserves a contiguous region of `max_model_len` slots, so token *p* of the sequence in region *r* lives at slot `r × max_model_len + p`. Module 08 changes only this mapping.
+
+Per step, build an `AttnMeta`:
+
+```python
+@dataclass
+class AttnMeta:
+    write_slots: Tensor   # [T]        where each new token's K/V goes
+    gather_slots: Tensor  # [B, Kmax]  every slot of each sequence's context (padded)
+    q_batch_idx: Tensor   # [T]        which sequence each new token belongs to
+    q_pos_idx: Tensor     # [T]        its index among that sequence's new tokens
+    mask: Tensor          # [B, 1, Qmax, Kmax] causal, per sequence
+```
+
+Attention then becomes write → gather → attend:
+
+```python
+k_cache[meta.write_slots] = k                     # 1) store this step's K/V
+K = k_cache[meta.gather_slots].transpose(1, 2)    # 2) [B, kv_heads, Kmax, d]
+V = v_cache[meta.gather_slots].transpose(1, 2)
+Q = q.new_zeros(B, Qmax, n_heads, d)
+Q[meta.q_batch_idx, meta.q_pos_idx] = q           # 3) unpack queries
+out = F.scaled_dot_product_attention(Q.transpose(1, 2), K_rep, V_rep, attn_mask=meta.mask)
+```
+
+Real engines skip the gather: their attention kernels read K/V straight from the slots. That's one source of the speed gap you'll measure in module 08. Here, clarity wins.
+
+### The scheduler and the step
+
+Each `Sequence` tracks `num_computed_tokens`, the number of tokens whose K/V is already in the cache. Each step feeds `all_tokens[num_computed_tokens:]`. After a token is sampled, the sequence is one token ahead of its cache again, and that one token is next step's decode.
+
+```python
+def schedule(self):
+    out, budget = SchedulerOutput(), self.max_num_batched_tokens
+    for seq in self.running:                                   # decodes first
+        n = min(seq.num_tokens - seq.num_computed_tokens, budget)
+        self.kv.allocate(seq, n); out.scheduled.append((seq, n)); budget -= n
+    while self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
+        seq = self.waiting[self.policy.pick_next(self.waiting)]  # FCFS: index 0
+        n = min(seq.num_tokens - seq.num_computed_tokens, budget)
+        if not self.kv.allocate(seq, n):
+            break                                              # no memory: wait
+        self.waiting.remove(seq); self.running.append(seq); out.scheduled.append((seq, n)); budget -= n
+    return out
+```
+
+```python
+def step(self):
+    out = self.scheduler.schedule()
+    tokens, positions, meta = self.pack(out)        # flat batch + AttnMeta
+    logits = self.model(tokens, positions, meta, self.kv.k, self.kv.v, logits_indices)
+    for seq, n in out.scheduled:
+        seq.num_computed_tokens += n
+    for seq in sequences_that_reached_their_end:    # only they get a new token
+        tok = sample(logits[i], seq.params)
+        seq.output_token_ids.append(tok)
+        if tok in eos or len(seq.output_token_ids) == seq.params.max_tokens:
+            self.scheduler.finish(seq)              # leaves the batch, frees its memory
+```
+
+Two details matter:
+
+- **Compute logits only where you'll sample.** The LM head on SmolLM2 is 576 × 49,152, so running it on all 300 prompt tokens would be pure waste. Pass `logits_indices`.
+- **The token budget** (`max_num_batched_tokens`) caps the tokens in one step. A prompt longer than the remaining budget gets a partial chunk now and the rest next step. That's chunked prefill, which you'll experiment with in module 08.
+
+**M4 CPU, 32 requests, output lengths 8–256, 8 seats:** static batching gives 121 useful tok/s, continuous batching **239 useful tok/s (1.98×)**. Same model, same math, different scheduling.
+
+## Step 6: serve it
+
+The engine is synchronous PyTorch. HTTP is asyncio. Never run `step()` on the event loop, or every client stalls for the length of a step. Instead:
+
+```text
+HTTP handler (asyncio)                    engine thread
+  seq = engine.new_sequence(...)  ──inbox (queue.Queue)──▶  add_sequence(seq)
+  q = asyncio.Queue()                                       while has_unfinished: outs = step()
+  async for out in q: yield SSE  ◀── loop.call_soon_threadsafe(q.put_nowait, out) ──
+  client disconnects → inbox.put(("abort", id))  ──▶  abort: free its KV now
+```
+
+The streaming format is the one every OpenAI client expects, which is server-sent events:
+
+```text
+data: {"id":"cmpl-1","object":"text_completion","choices":[{"index":0,"text":" Paris","finish_reason":null}]}
+
+data: {"id":"cmpl-1","object":"text_completion","choices":[{"index":0,"text":".","finish_reason":"length"}]}
+
+data: [DONE]
+```
+
+**Detokenize incrementally.** Decode all output ids so far and emit only the new suffix. Decoding one token at a time breaks multi-byte characters (an emoji can span several tokens). Hold back output that ends in `�`, the half-decoded character marker.
+
+<Lab id="build-engine-core-stages" title="Stages 0–2: naive, KV cache, static batching" level="intermediate" time="90 min" env="laptop CPU (any OS), Apple Silicon, or a Colab T4">
+
+<Step n={1} title="Write config.py, loader.py and model.py">
+
+Parse `config.json` into a dataclass (layers, heads, KV heads, head dim, RoPE theta and scaling, tied embeddings, EOS ids). Build the modules with HF-compatible names and load the safetensors. Pick the dtype by device: float32 on CPU, float16 on MPS or a T4, bfloat16 on Ampere and newer.
+
+</Step>
+
+<Step n={2} title="Prove it matches Hugging Face">
+
+Compare logits for one prompt against `AutoModelForCausalLM` (allowed in tests only), then greedy outputs for 32 tokens. Aim for a max logit difference below `1e-4` in float32.
+
+</Step>
+
+<Step n={3} title="Stage 0 and stage 1">
+
+Write `stages/s0_naive.py` and `stages/s1_kvcache.py` and run both with `--max-tokens 256`. Time each token, and print the first, middle and last token times. Also print the KV cache size divided by the number of tokens.
+
+</Step>
+
+<Step n={4} title="Stage 2: static batching">
+
+Write `stages/s2_static_batch.py` with left padding. Run batch sizes 1, 2, 4, 8, 16 for 64 tokens each, and record total and per-sequence tok/s.
+
+</Step>
+
+<Hint>
+
+If batched outputs differ from batch-1 outputs, it's almost always one of these:
+
+1. **Positions.** Padded rows must start at position 0 at their first real token: `positions = valid.cumsum(-1) - 1`.
+2. **Mask.** Padding keys must be masked in every decode step too, so keep the `valid` mask and append `True` each step.
+3. **Fully masked rows.** A padding *query* row with nothing to attend to produces NaN in SDPA. Let padding rows attend to themselves.
+
+</Hint>
+
+<Solution>
+
+The reference versions are `tinyserve/stages/s0_naive.py`, `s1_kvcache.py` and `s2_static_batch.py`. Expected shape (M4 CPU numbers):
+
+| | Result |
+|---|---|
+| s0, 256 tokens | 13.2 s; per-token time grows ~20 → 89 ms |
+| s1, 256 tokens | 11.7 ms/token flat, about 3 s total; 45.0 KiB/token |
+| s2, batch 1 → 8 | 90 → 355 tok/s total; 90 → 44 tok/s per sequence |
+
+On a T4 the s2 numbers scale much further with batch size, because a GPU has far more compute to spare during memory-bound decode than a CPU does.
+
+</Solution>
+
+</Lab>
+
+<Lab id="build-engine-core-engine" title="The engine: continuous batching + streaming server + bench" level="advanced" time="3–4 h" env="laptop CPU, Apple Silicon or Colab T4">
+
+<Step n={1} title="sequence.py, kv_cache.py (contiguous), scheduler.py, engine.py">
+
+Follow the design above: a `Sequence` with `num_computed_tokens`, a `ContiguousKVCache` with a slot pool and fixed regions, a scheduler with a token budget and a pluggable `Policy` (FCFS for now), and an `LLMEngine` with `add_request`, `step` and `has_unfinished`.
+
+</Step>
+
+<Step n={2} title="Extend your correctness test">
+
+Run 6 different prompts **together** through the engine and compare each against HF one at a time. Then rerun with `max_num_batched_tokens=7`, which forces prompts to be split across steps, and with `max_num_seqs=1`. All three must match exactly.
+
+</Step>
+
+<Step n={3} title="server.py and bench.py">
+
+Write the background-thread engine loop, `/v1/completions` and `/v1/chat/completions` with `stream: true`, `/v1/models` and `/health`. Then write a load generator that keeps N requests in flight and records TTFT, the gaps between chunks (ITL) and end-to-end time. Report p50, p95 and p99.
+
+</Step>
+
+<Step n={4} title="Measure">
+
+```bash
+python -m tinyserve.server --kv-cache contiguous --max-num-seqs 16 --port 8000
+for c in 1 4 16; do
+  python -m tinyserve.bench --base-url http://localhost:8000/v1 --num-prompts 96 \
+    --concurrency $c --input-len 128 --output-len 64
+done
+```
+
+</Step>
+
+<Hint title="Hint: the server hangs or one client blocks everyone">
+
+- Calling `engine.step()` inside an `async def` handler blocks the event loop. Run it in a thread.
+- `asyncio.Queue` is not thread-safe. The engine thread must use `loop.call_soon_threadsafe(q.put_nowait, out)`.
+- If an idle engine thread spins at 100% CPU, block on the inbox with a timeout when there's no work.
+
+</Hint>
+
+<Solution>
+
+The reference is `tinyserve/` (`engine.py`, `scheduler.py`, `server.py`, `bench.py`), and `pytest -q` runs 18 tests. M4 CPU, paged cache, 128-word prompts, 64 output tokens:
+
+| Concurrency | Output tok/s | TTFT p50 | ITL p50 / p95 |
+|---|---|---|---|
+| 1 | 74 | 49 ms | 12.8 / 13.8 ms |
+| 4 | 145 | 150 ms | 24.5 / 29.9 ms |
+| 16 | 308 | 324 ms | 40.8 / 113 ms |
+
+Read it like a serving engineer: 16× the users gives 4.2× the throughput, while each user's token gaps get 3.2× longer. On a CPU the "free" batching headroom is small. On a GPU it's much larger, which you'll see in module 08.
+
+</Solution>
+
+</Lab>
+
+<Project stage="07" title="Checkpoint: tag it">
+
+Commit and `git tag stage-07-continuous-batching`. In `RESULTS.md`, record:
+
+- your stage 0/1/2 numbers
+- the concurrency 1/4/16 table
+- one paragraph on why throughput grew less than linearly with concurrency on your hardware
+
+</Project>
+
+## Break it on purpose
+
+Each experiment takes about 5 minutes. Predict first, then run.
+
+1. **One seat.** Start the server with `--max-num-seqs 1` and bench at concurrency 16. TTFT should explode while ITL looks great. That's a single-user server pretending to be multi-user.
+2. **Block the event loop.** Add `time.sleep(0.5)` inside the completions handler (a stand-in for "tokenization is slow"). Every *other* stream freezes too. Then fix it with `await asyncio.to_thread(...)`.
+3. **Forget to abort.** Remove the abort-on-disconnect path, start 16 streaming curls, and Ctrl-C them. Watch `/health`: the engine keeps generating for clients that are gone.
+4. **Logits everywhere.** Compute the LM head for every packed token instead of only the last per sequence. How much slower are long-prompt requests?
+
+<PyRunner
+  title="A continuous-batching scheduler you can hack (no model, just the scheduling)"
+  code={`
+import random
+
+random.seed(1)
+MAX_SEQS, BUDGET = 4, 64            # seats, tokens per step
+reqs = [dict(id=i, prompt=random.choice([10, 40, 120]), out=random.choice([4, 16, 64]), arrive=i * 3)
+        for i in range(12)]
+waiting, running, done, t = [], [], [], 0
+for r in reqs: r.update(computed=0, generated=0)
+
+while len(done) < len(reqs):
+    waiting += [r for r in reqs if r["arrive"] == t]
+    budget, ran = BUDGET, []
+    for r in running:                                   # 1) running sequences first
+        need = r["prompt"] + r["generated"] - r["computed"]
+        n = min(need, budget); budget -= n; r["computed"] += n; ran.append((r["id"], n))
+    while waiting and budget > 0 and len(running) < MAX_SEQS:   # 2) admit newcomers
+        r = waiting.pop(0); n = min(r["prompt"], budget); budget -= n
+        r["computed"] += n; running.append(r); ran.append((r["id"], n))
+    for r in list(running):                             # 3) sample where a chunk reached the end
+        if r["computed"] == r["prompt"] + r["generated"]:
+            r["generated"] += 1
+            if r["generated"] == r["out"]:
+                running.remove(r); done.append((r["id"], t - r["arrive"]))
+    if t % 10 == 0: print(f"t={t:3d} step tokens={BUDGET-budget:3d} ran={ran}")
+    t += 1
+
+print("\\nlatency per request (steps):", sorted(done))
+print("Try: MAX_SEQS=1, BUDGET=8, or admit the SHORTEST prompt first instead of FIFO.")
+`}
+/>
+
+<Curiosity>
+
+- Your engine and vLLM both compute the same math. List three places where yours does work vLLM doesn't. (Look at what happens to K/V in every layer of every step.)
+- On a GPU, why might batch 16 be *barely slower per step* than batch 1, while on your CPU it's clearly slower? Use the roofline numbers from module 02.
+- What happens to TTFT for a newcomer if 15 sequences are decoding and its prompt has 2,000 tokens? Where should it go in the batch? (Module 08 answers this with chunked prefill.)
+- `temperature=0` is deterministic in your engine. Is it in vLLM under load? Search for "batch invariance".
+
+</Curiosity>
+
+<Notebook id="build-engine-core-notes" prompt="Your stage 0/1/2 numbers, your concurrency table, and one surprise:" />
+
+<Quiz
+  id="build-engine-core"
+  questions={[
+    {
+      q: "Why does the naive generate loop get slower with every token?",
+      options: ["The model gets bigger", "It recomputes attention, K and V for the entire sequence at every step", "The tokenizer slows down", "Python's garbage collector"],
+      answer: 1,
+      explain: "Without a KV cache, token n reprocesses all n previous tokens, so the total cost is quadratic."
+    },
+    {
+      q: "What is the key scheduling change from static to continuous batching?",
+      options: ["Bigger batches", "Scheduling at every decode step, so finished requests leave and new ones join immediately", "Using FP8", "Sorting prompts by length"],
+      answer: 1,
+      explain: "Iteration-level scheduling (Orca) removes the 'wait for the longest request' waste."
+    },
+    {
+      q: "Why pack all new tokens into one flat [T] tensor instead of padding to [B, L]?",
+      options: ["PyTorch requires it", "A newcomer may bring 500 prompt tokens while others bring 1; padding would waste most of the compute", "It uses less KV memory", "It makes sampling faster"],
+      answer: 1,
+      explain: "Linear layers don't care about sequence boundaries; only attention needs metadata."
+    },
+    {
+      q: "Why must the engine loop run outside the asyncio event loop?",
+      options: ["Threads are faster", "A step blocks for milliseconds or more; on the event loop it would freeze every client's stream and new connections", "FastAPI forbids PyTorch", "To use more GPUs"],
+      answer: 1,
+      explain: "Keep the event loop for I/O; do compute in a dedicated thread (or process) and hand results back thread-safely."
+    },
+    {
+      q: "What is the right first test for a new engine?",
+      options: ["Throughput at concurrency 64", "Greedy output equals a reference implementation token for token", "Memory usage", "p99 latency"],
+      answer: 1,
+      explain: "Speed numbers from an incorrect engine are meaningless. Keep the correctness test running forever."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI '22)", url: "https://www.usenix.org/conference/osdi22/presentation/yu", type: "paper", note: "Iteration-level scheduling and selective batching: what you just built." },
+    { title: "nano-vllm", url: "https://github.com/GeeeekExplorer/nano-vllm", type: "repo", note: "A compact vLLM-style engine. Read its scheduler and model runner next to yours." },
+    { title: "Andrej Karpathy: Let's reproduce GPT-2 / nanoGPT", url: "https://github.com/karpathy/nanoGPT", type: "repo", note: "If the forward pass still feels like magic, build one from the training side." },
+    { title: "Hugging Face: Llama model implementation", url: "https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py", type: "repo", note: "The reference you test against. Compare RoPE and GQA line by line." },
+    { title: "Anyscale: How continuous batching enables 23x throughput in LLM inference", url: "https://www.anyscale.com/blog/continuous-batching-llm-inference", type: "blog", note: "The classic explainer with benchmarks." },
+    { title: "Server-sent events (MDN)", url: "https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events", type: "docs", note: "The streaming wire format every OpenAI-compatible server uses." }
+  ]}
+/>

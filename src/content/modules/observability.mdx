@@ -1,0 +1,448 @@
+## What's different about observing LLM services
+
+A normal web service has one latency number per request. An LLM service streams, so a single request has a **time to first token**, a **rhythm** of tokens after that, and a total duration that depends mostly on how much the model decided to say. A 30-second request can be perfectly healthy; a 3-second one can be broken.
+
+The GPU adds its own traps: "GPU utilization 100%" can mean the GPU is doing almost nothing useful, and a GPU can quietly fall off the bus with an XID error while the pod looks fine.
+
+<KeyIdea>
+Measure in four layers: **what users feel** (TTFT, ITL, errors), **what the engine is doing** (queue, batch, KV cache), **what the GPU is doing** (memory, SM activity, power, errors), and **what it costs** (tokens/s per GPU). Alert on the first layer; debug with the other three.
+</KeyIdea>
+
+## Layer 1: user-facing signals and SLOs
+
+| Signal | Why it matters | Example SLO |
+|---|---|---|
+| TTFT | "Is it thinking?" Queueing + prefill | p95 under 1 s for chat |
+| ITL / TPOT | Reading speed while streaming | p95 under 60 ms |
+| Error rate | 5xx, timeouts, aborted streams, OOM-rejected requests | 99.5% success |
+| Output tokens/request | Detects truncated or runaway generations | Alert on sudden shifts |
+
+Write SLOs **per workload**: a code-completion endpoint needs TTFT under ~300 ms, a batch summarization job may not care about TTFT at all.
+
+Don't set an SLO on total request latency for chat: it's mostly a function of output length, which you don't control.
+
+## Layer 2: engine metrics (vLLM)
+
+vLLM exposes Prometheus metrics at `/metrics` on the same port as the API. The ones you'll use every day (names drift slightly between versions, so check yours with `curl localhost:8000/metrics | grep ^vllm`):
+
+| Metric | Type | Use |
+|---|---|---|
+| `vllm:time_to_first_token_seconds` | histogram | TTFT percentiles |
+| `vllm:inter_token_latency_seconds` (older: `vllm:time_per_output_token_seconds`) | histogram | ITL / TPOT percentiles |
+| `vllm:e2e_request_latency_seconds` | histogram | Total request time |
+| `vllm:request_queue_time_seconds` | histogram | Time spent waiting before scheduling |
+| `vllm:num_requests_running` | gauge | Current batch size |
+| `vllm:num_requests_waiting` | gauge | Queue depth: best saturation signal |
+| `vllm:kv_cache_usage_perc` (older: `vllm:gpu_cache_usage_perc`) | gauge | KV cache fullness, 0–1 |
+| `vllm:num_preemptions_total` | counter | KV pressure forcing evictions |
+| `vllm:prompt_tokens_total`, `vllm:generation_tokens_total` | counter | Token throughput |
+| `vllm:prefix_cache_hits_total` / `..._queries_total` | counter | Prefix cache hit rate |
+
+Handy PromQL:
+
+```promql
+# p95 TTFT over 5 minutes, per model
+histogram_quantile(0.95,
+  sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+
+# output tokens per second
+sum by (model_name) (rate(vllm:generation_tokens_total[1m]))
+
+# queue depth and batch fullness
+sum(vllm:num_requests_waiting)
+avg(vllm:kv_cache_usage_perc)
+
+# preemptions per minute (should be ~0)
+sum(rate(vllm:num_preemptions_total[5m])) * 60
+```
+
+### How histogram percentiles actually work
+
+Prometheus histograms don't store individual requests. They store **counts in buckets** (e.g. "how many TTFTs were ≤ 0.1 s, ≤ 0.25 s, ≤ 0.5 s…"), and `histogram_quantile` **interpolates** inside a bucket. If your buckets are coarse, your p99 is a guess. Try it:
+
+<PyRunner
+  title="Re-implement histogram_quantile and see how buckets distort percentiles"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+
+rng = np.random.default_rng(42)
+# true TTFT samples: mostly fast, with a slow tail
+ttft = np.concatenate([rng.lognormal(np.log(0.2), 0.4, 9500),
+                       rng.lognormal(np.log(2.5), 0.3, 500)])
+
+def histogram_quantile(q, buckets, samples):
+    # cumulative counts per upper bound, like Prometheus _bucket{le="..."}
+    bounds = list(buckets) + [float("inf")]
+    cum = [int((samples <= b).sum()) for b in bounds]
+    rank = q * cum[-1]
+    prev_b, prev_c = 0.0, 0
+    for b, c in zip(bounds, cum):
+        if c >= rank:
+            if b == float("inf"):
+                return prev_b          # Prometheus returns the last finite bound
+            # linear interpolation inside this bucket
+            return prev_b + (b - prev_b) * (rank - prev_c) / max(c - prev_c, 1)
+        prev_b, prev_c = b, c
+
+coarse = [0.1, 0.5, 1, 5, 10]
+fine   = [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4, 5, 10]
+
+for q in [0.5, 0.95, 0.99]:
+    true = np.quantile(ttft, q)
+    print(f"p{int(q*100):<3d} true={true:6.3f}s  coarse={histogram_quantile(q, coarse, ttft):6.3f}s"
+          f"  fine={histogram_quantile(q, fine, ttft):6.3f}s")
+# Try: change the slow tail from 500 to 2000 samples, or move the 2.5 s bucket. Which buckets matter most for p99?
+`}
+/>
+
+## Layer 3: GPU metrics (DCGM)
+
+NVIDIA's **DCGM exporter** publishes GPU metrics for Prometheus (installed by the GPU Operator on Kubernetes, or as a standalone container).
+
+| Metric | What it really tells you |
+|---|---|
+| `DCGM_FI_DEV_GPU_UTIL` | % of time **any** kernel was running. 100% can still mean the GPU is mostly idle inside. Treat with suspicion. |
+| `DCGM_FI_PROF_SM_ACTIVE` | Fraction of streaming multiprocessors with work. Better "how busy" signal. |
+| `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` | Tensor core activity: are the expensive units doing matrix math? |
+| `DCGM_FI_PROF_DRAM_ACTIVE` | Memory bandwidth utilization. High during decode (module 03). |
+| `DCGM_FI_DEV_FB_USED` / `_FREE` | GPU memory. vLLM pre-allocates ~90%, so this looks "full" even when idle. That's expected. |
+| `DCGM_FI_DEV_POWER_USAGE`, `DCGM_FI_DEV_GPU_TEMP` | Thermal throttling, dying fans, power capping |
+| `DCGM_FI_DEV_XID_ERRORS` | Hardware/driver errors. Some XIDs mean "drain this node now". |
+
+<Callout type="warn" title="The GPU utilization trap">
+`nvidia-smi` and `DCGM_FI_DEV_GPU_UTIL` show "100%" for a server decoding at batch size 1, which is using a tiny fraction of the GPU's compute. Never use GPU utilization alone to argue that a GPU is "full". Look at batch size, SM activity, DRAM activity and tokens/s.
+</Callout>
+
+## Layer 4: cost and efficiency
+
+Two numbers to put on every dashboard:
+
+- **Output tokens/s per GPU**: `sum(rate(vllm:generation_tokens_total[5m])) / count(DCGM_FI_DEV_GPU_UTIL)`.
+- **Cost per 1M tokens**: GPU $/hour divided by tokens per hour, times 1M (module 17 does this properly).
+
+These turn "the GPUs look busy" into "we're spending $4 per million tokens at 30% average load".
+
+## Traces and logs
+
+- **Tracing.** vLLM can emit OpenTelemetry traces (`--otlp-traces-endpoint`). Combined with traces from your gateway and app, you can see where a slow request spent its time: auth, routing, queueing, prefill, decode, or your own RAG retrieval.
+- **Logs.** vLLM's periodic stats line (`Avg prompt throughput… Running: N reqs, Waiting: M reqs, GPU KV cache usage: X%`) is a free mini-dashboard.
+- **Privacy.** Prompts and completions are user data. Don't log them by default; if you must (for debugging or evals), sample, redact, set retention, and restrict access.
+
+## Load testing and the knee
+
+The goal of a load test is not "how many tok/s can it do". It's: **what load can it take while meeting the SLO**, and how does it fail beyond that?
+
+1. Use realistic prompt and output length distributions (sample your real traffic if you have it).
+2. Ramp the request rate in steps, holding each long enough for queues to stabilize (2–5 minutes).
+3. Plot p95 TTFT and p95 ITL against rate. Find the **knee**, where latency starts climbing fast.
+4. Set your autoscaling target and alert thresholds below the knee.
+
+Predict first: if one replica's knee is at 6 req/s, where is the knee for 3 replicas? Exactly 18? More? Less? Then use the simulator.
+
+<CapacitySim />
+
+<Lab id="observability-stack" title="Metrics stack: vLLM + Prometheus + Grafana (+ DCGM)" level="intermediate" time="60–90 min" env="GPU VM with Docker + NVIDIA Container Toolkit. CPU path: llama.cpp llama-server with --metrics instead of vLLM, skip DCGM">
+
+<NoGpu title="Same stack on a laptop: llama-server or a vLLM simulator, node-exporter instead of DCGM">
+
+Replace the `vllm` and `dcgm-exporter` services and keep Prometheus and Grafana as they are. Pick **one** model server:
+
+```yaml
+  # Option 1: a real model on CPU. Its metrics use llama.cpp names (llamacpp:*)
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-hf", "Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M", "--host", "0.0.0.0", "--port", "8000", "--metrics", "-np", "4"]
+    ports: ["8000:8000"]
+
+  # Option 2: llm-d-inference-sim fakes vLLM's API *and* its vllm:* metrics,
+  # so the vLLM PromQL and dashboards below work unchanged.
+  # See github.com/llm-d/llm-d-inference-sim for the current image and flags (model name, TTFT, inter-token latency).
+
+  node-exporter:            # host CPU/memory metrics in place of DCGM
+    image: prom/node-exporter:latest
+    ports: ["9100:9100"]
+```
+
+In `prometheus.yml`, point the first job at `llm:8000` and replace the `dcgm` job with `node-exporter:9100`.
+
+- **With llama-server**, run `curl -s localhost:8000/metrics` and map each panel to its llama.cpp equivalent: requests processing/deferred ≈ running/waiting, KV cache usage ratio ≈ KV usage. It's good practice in reading an unfamiliar exporter. Names vary by version, so grep for them.
+- **For the GPU row**, graph CPU utilization and memory from node-exporter, then read the [DCGM field list](https://docs.nvidia.com/datacenter/dcgm/latest/dcgm-api/dcgm-api-field-ids.html) and write down which DCGM metric you'd put in each panel on a real GPU.
+
+What you lose: real GPU utilization, power and memory signals. The point of the lab, a dashboard that goes from user experience to engine to hardware, still holds.
+
+</NoGpu>
+
+
+<Step n={1} title="Compose file">
+
+Save as `docker-compose.yml`:
+
+```yaml
+services:
+  vllm:
+    image: vllm/vllm-openai:v0.11.0
+    command: ["--model", "Qwen/Qwen2.5-1.5B-Instruct", "--max-model-len", "4096"]
+    ports: ["8000:8000"]
+    ipc: host
+    volumes: ["~/.cache/huggingface:/root/.cache/huggingface"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+
+  dcgm-exporter:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:latest   # pin a tag from NGC in real use
+    cap_add: [SYS_ADMIN]
+    ports: ["9400:9400"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml"]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:latest
+    ports: ["3000:3000"]
+```
+
+And `prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: vllm
+    static_configs: [{ targets: ["vllm:8000"] }]
+  - job_name: dcgm
+    static_configs: [{ targets: ["dcgm-exporter:9400"] }]
+```
+
+</Step>
+
+<Step n={2} title="Bring it up and verify scraping">
+
+```bash
+docker compose up -d
+curl -s localhost:8000/metrics | grep -E "^vllm:(num_requests|time_to_first)" | head
+curl -s localhost:9400/metrics | grep DCGM_FI_DEV_GPU_UTIL
+```
+
+Open Prometheus at `localhost:9090` → Status → Targets: both should be UP.
+
+</Step>
+
+<Step n={3} title="Build a dashboard">
+
+In Grafana (`localhost:3000`, admin/admin), add Prometheus (`http://prometheus:9090`) as a data source and create panels for: p50/p95 TTFT, p95 ITL, running vs waiting requests, KV cache usage, output tokens/s, GPU SM activity or utilization, GPU memory, and power. The vLLM repo also ships an example Grafana dashboard JSON under its examples directory that you can import and compare.
+
+</Step>
+
+<Hint>
+If the `vllm` target is DOWN, Prometheus can't resolve the service name: make sure all services are in the same compose file (same network) and that vLLM has finished loading (`docker compose logs -f vllm`). `DCGM_FI_PROF_*` metrics may be missing on consumer GPUs and some cloud VMs; the `DCGM_FI_DEV_*` ones work almost everywhere.
+</Hint>
+
+<Solution>
+
+A minimal useful dashboard has one row per layer: **User** (TTFT p50/p95, ITL p95, error rate), **Engine** (running, waiting, KV usage, preemptions/min, prefix cache hit rate), **GPU** (SM active or GPU util, memory used, power, temperature), **Efficiency** (output tok/s, tok/s per GPU). When idle, note that GPU memory is already ~90% used: that's vLLM's pre-allocated KV cache, not a leak.
+
+</Solution>
+
+</Lab>
+
+<Lab id="observability-load-test" title="Load test, find the knee, write alerts" level="intermediate" time="60 min" env="the stack from the previous lab; Python with locust">
+
+<NoGpu title="Works on the CPU stack too">
+
+Run the same locustfile against your llama-server or simulator (change `"model"` to whatever name your server reports at `/v1/models`). A CPU server saturates at a few concurrent users, so start with 1–2 users and add 1 at a time. The knee shows up sooner, which makes it *easier* to see. With the simulator, set a fixed TTFT and inter-token latency plus a low max-concurrency, and you'll get a textbook queueing curve to compare against the CapacitySim above.
+
+</NoGpu>
+
+
+<Step n={1} title="A streaming load test">
+
+Save as `locustfile.py`:
+
+```python
+import json, random, time
+from locust import HttpUser, task, between, events
+
+PROMPTS = ["Explain TCP slow start.", "Write a haiku about GPUs.",
+           "Summarize the causes of World War I in 200 words."]
+
+class Chat(HttpUser):
+    wait_time = between(0.5, 2)
+
+    @task
+    def chat(self):
+        body = {"model": "Qwen/Qwen2.5-1.5B-Instruct", "stream": True,
+                "max_tokens": random.choice([64, 256, 512]),
+                "messages": [{"role": "user", "content": random.choice(PROMPTS)}]}
+        start = time.perf_counter()
+        first = None
+        with self.client.post("/v1/chat/completions", json=body, stream=True,
+                              catch_response=True, name="chat") as r:
+            for line in r.iter_lines():
+                if line and first is None:
+                    first = time.perf_counter()
+                    events.request.fire(request_type="TTFT", name="ttft",
+                        response_time=(first - start) * 1000, response_length=0,
+                        exception=None, context={})
+            r.success()
+```
+
+Run: `locust -f locustfile.py --host http://localhost:8000` and open `localhost:8089`.
+
+</Step>
+
+<Step n={2} title="Ramp and watch">
+
+Increase users in steps (5, 10, 20, 50, 100, 200), holding each for 2–3 minutes. Watch both the Locust charts and your Grafana dashboard. Record p95 TTFT, waiting requests and tokens/s at each step.
+
+</Step>
+
+<Step n={3} title="Write alert rules">
+
+Write Prometheus alerting rules for: p95 TTFT over your SLO for 5 minutes, waiting requests above a threshold for 5 minutes, any preemptions sustained, and the scrape target being down.
+
+</Step>
+
+<Hint>
+For the TTFT alert, wrap the `histogram_quantile` query from this module in a comparison, e.g. `> 1`, and add `for: 5m` so a single spike doesn't page anyone.
+</Hint>
+
+<Solution>
+
+```yaml
+groups:
+  - name: llm-serving
+    rules:
+      - alert: HighTTFT
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m]))) > 1
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "p95 TTFT above 1s for {{ $labels.model_name }}" }
+      - alert: RequestsQueueing
+        expr: sum by (model_name) (vllm:num_requests_waiting) > 10
+        for: 5m
+        labels: { severity: ticket }
+      - alert: KVCachePreemptions
+        expr: sum(rate(vllm:num_preemptions_total[10m])) > 0
+        for: 15m
+        labels: { severity: ticket }
+      - alert: LLMTargetDown
+        expr: up{job="vllm"} == 0
+        for: 2m
+        labels: { severity: page }
+```
+
+During the ramp you should see: TTFT flat while `waiting` stays at 0, then the knee exactly where `waiting` starts climbing and KV usage approaches 100%. Tokens/s keeps rising a bit past the knee and then plateaus: throughput looks great while users suffer, which is why you alert on TTFT and queueing, not throughput.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 15" title="Instrument tinyserve like a production engine">
+
+tinyserve exposes `/metrics` from `tinyserve/metrics.py` (about 150 lines, no dependencies). Read it first: it's the clearest way to see what a Prometheus histogram really is (cumulative `_bucket{le=...}` counters plus `_sum` and `_count`). Its names mirror vLLM's, with `tinyserve:` instead of `vllm:`.
+
+```bash
+python -m tinyserve.server --model HuggingFaceTB/SmolLM2-135M-Instruct --port 8001 &
+curl -s localhost:8001/metrics | grep -v '^#' | head -20
+```
+
+Add it as a second scrape target in the Prometheus config from lab 1:
+
+```yaml
+  - job_name: tinyserve
+    static_configs:
+      - targets: ["host.docker.internal:8001"]
+```
+
+Build the same panels you built for vLLM. Only the prefix changes:
+
+```promql
+# p95 time to first token
+histogram_quantile(0.95, sum by (le) (rate(tinyserve:time_to_first_token_seconds_bucket[1m])))
+# p95 inter-token latency
+histogram_quantile(0.95, sum by (le) (rate(tinyserve:inter_token_latency_seconds_bucket[1m])))
+# output tokens/s, queue depth, KV usage, preemptions/min
+sum(rate(tinyserve:generation_tokens_total[1m]))
+sum(tinyserve:num_requests_waiting)
+max(tinyserve:kv_cache_usage_perc)
+sum(rate(tinyserve:num_preemptions_total[5m])) * 60
+```
+
+Tip: make the prefix a Grafana dashboard variable (`vllm` / `tinyserve`) and one dashboard covers both engines.
+
+**Your tasks:**
+
+1. Run the load test from lab 2 against tinyserve with deliberately tight memory (`--num-kv-blocks 40`). Which panel shows trouble first: queue depth, KV usage or preemptions? Does that match what you'd expect from module 08?
+2. **Add a metric vLLM has and tinyserve lacks:** `tinyserve:request_queue_time_seconds`, the time from arrival to first scheduling. `Sequence` already records `arrival_time` and `first_scheduled_time`, and `EngineObserver.on_first_token` is a good place to observe it. Then explain a TTFT spike as "queueing" vs "slow prefill" from the dashboard alone.
+3. Compare `curl localhost:8000/metrics` on vLLM with tinyserve's. List three vLLM metrics you'd want in production and say what each one would have told you during this module's labs.
+
+</Project>
+
+<Notebook id="observability-notes" prompt="Your knee (users or req/s), p95 TTFT/ITL before and after it, which metric moved first, your SLO and alert thresholds:" />
+
+<Curiosity>
+
+- Leave the server idle and look at `DCGM_FI_DEV_FB_USED`. Then send one request and look at `DCGM_FI_DEV_GPU_UTIL`. Which of these numbers would mislead a manager? How would you explain it?
+- Send one request with a 6,000-token prompt while 20 users are chatting. What happens to everyone else's ITL? Does chunked prefill (module 06) show up in the metrics?
+- Can you detect a "runaway" generation (a model repeating itself until `max_tokens`) from metrics alone? Which metric would move?
+- What should a health check actually check? `/health` returns OK while the GPU is wedged on some failure modes. Design a synthetic probe that sends a tiny real request and checks the answer.
+
+</Curiosity>
+
+<Quiz
+  id="observability"
+  questions={[
+    {
+      q: "Which signal is the best early warning that an LLM server is saturated?",
+      options: ["GPU memory used", "vllm:num_requests_waiting (queue depth) rising", "CPU utilization", "Disk I/O"],
+      answer: 1,
+      explain: "GPU memory is pre-allocated and CPU stays low. Requests waiting in the queue directly predict TTFT growth."
+    },
+    {
+      q: "DCGM_FI_DEV_GPU_UTIL shows 100% at batch size 1. What does that mean?",
+      options: ["The GPU is fully used and you need more GPUs", "A kernel was running most of the time, but most of the GPU's compute may be idle", "The GPU is overheating", "The metric is broken"],
+      answer: 1,
+      explain: "It measures time with any kernel active, not how much of the chip is busy. Use SM activity, batch size and tokens/s."
+    },
+    {
+      q: "Why is an SLO on total request latency a poor choice for chat?",
+      options: ["It's hard to measure", "It's dominated by output length, which depends on the model's answer, not your infra", "Prometheus can't store it", "It's always under 1 s"],
+      answer: 1,
+      explain: "Use TTFT and inter-token latency, which reflect infra health regardless of answer length."
+    },
+    {
+      q: "Your histogram buckets for TTFT are 0.1, 0.5, 1, 5, 10 seconds. What's the risk?",
+      options: ["None", "p95/p99 values get interpolated across huge buckets and can be badly wrong", "Prometheus will reject them", "It doubles storage costs"],
+      answer: 1,
+      explain: "histogram_quantile interpolates within a bucket. Put more buckets near your SLO threshold."
+    },
+    {
+      q: "In a load ramp, throughput keeps rising slightly past the knee. What do users see?",
+      options: ["Faster responses", "Rapidly growing TTFT because requests are queueing", "No change", "Shorter answers"],
+      answer: 1,
+      explain: "Throughput hides queueing. That's why you alert on latency and queue depth."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "vLLM: Production metrics", url: "https://docs.vllm.ai/en/latest/usage/metrics.html", type: "docs", note: "The full list of exported metrics for your version." },
+    { title: "NVIDIA DCGM exporter", url: "https://github.com/NVIDIA/dcgm-exporter", type: "repo", note: "GPU metrics for Prometheus, with default counters CSV." },
+    { title: "Prometheus: Histograms and summaries", url: "https://prometheus.io/docs/practices/histograms/", type: "docs", note: "How bucket choice affects quantile accuracy." },
+    { title: "Google SRE Workbook: Alerting on SLOs", url: "https://sre.google/workbook/alerting-on-slos/", type: "book", note: "Burn-rate alerting, the gold standard for SLO alerts." },
+    { title: "OpenTelemetry semantic conventions for GenAI", url: "https://opentelemetry.io/docs/specs/semconv/gen-ai/", type: "docs", note: "Standard attribute names for LLM spans and metrics." },
+    { title: "Locust documentation", url: "https://docs.locust.io/", type: "docs", note: "Python load testing; easy to adapt for streaming." }
+  ]}
+/>

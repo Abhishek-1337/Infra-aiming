@@ -1,0 +1,407 @@
+## Why an inference person should care about training
+
+Most AI infra jobs touch training sooner or later: a team wants to fine-tune on support tickets, a research group needs a cluster, someone asks why the "small" fine-tune OOMs on an 80 GB GPU. You don't need to be an ML researcher. You need to know **where the memory goes, where the time goes, and what breaks at scale**.
+
+This module has two halves:
+
+1. **Fine-tuning on one GPU** with LoRA/QLoRA, then serving the result with the vLLM setup you already have.
+2. **The infrastructure of training at scale**: sharding, checkpointing, schedulers, storage and failures.
+
+## Inference memory vs training memory
+
+For inference you need the weights plus the KV cache. Training needs much more, because for every *trainable* parameter you also store a gradient and optimizer state, and you keep activations from the forward pass around for the backward pass.
+
+With mixed-precision AdamW, the usual accounting per trainable parameter:
+
+| What | Bytes per parameter | Why |
+|---|---|---|
+| BF16 weights | 2 | used in forward/backward |
+| BF16 gradients | 2 | one per weight |
+| FP32 master weights | 4 | small updates get lost in BF16 |
+| Adam first moment (m) | 4 | running mean of gradients |
+| Adam second moment (v) | 4 | running mean of squared gradients |
+| **Total** | **~16** | before activations |
+
+So a full fine-tune of an 8B model needs about **8B × 16 = 128 GB** before a single activation. That doesn't fit on one 80 GB GPU. Inference of the same model in BF16 needs ~16 GB.
+
+<KeyIdea>
+Training memory ≈ **16 bytes × trainable parameters** + activations. Every trick in this module (LoRA, QLoRA, ZeRO/FSDP, checkpointing) attacks one of those two terms.
+</KeyIdea>
+
+## LoRA and QLoRA in one picture
+
+**LoRA** freezes the original weights and learns a small low-rank update for selected matrices: instead of updating a 4096×4096 matrix W, you learn A (4096×r) and B (r×4096) and use W + B·A. With r = 16, that's 131k trainable numbers instead of 16.8M, under 1%.
+
+- Frozen base weights: 2 bytes/param (BF16), no gradients, no optimizer state.
+- Trainable LoRA weights: 16 bytes/param, but there are very few of them.
+- Activations: still there, and often the biggest remaining term.
+
+**QLoRA** goes further: the frozen base is stored in 4-bit (NF4), dequantized on the fly during compute. An 8B model's base drops from ~16 GB to ~5 GB, which is why people fine-tune 7–8B models on a single 24 GB consumer GPU, and small models on a free T4.
+
+The result of a LoRA fine-tune is an **adapter**: a few tens of MB that sits next to the base model. Inference engines can load many adapters on one base model and pick one per request (multi-LoRA serving), which is a huge infra win.
+
+<Callout type="tip" title="Predict first">
+Before touching the calculator: how much GPU memory does a **full** fine-tune of Llama 3.1 8B need with sequence length 2048 and micro-batch 2? And with **QLoRA** at rank 16? Write both numbers down.
+</Callout>
+
+<TrainingMemoryCalc />
+
+Things to try:
+
+- Turn activation checkpointing off. Which term explodes, and how does it depend on sequence length?
+- Full fine-tune on 8× A100 80GB: compare ZeRO-0 (plain DDP), ZeRO-2 and ZeRO-3. Which stage first makes it fit?
+- QLoRA on an RTX 4090: what's the longest sequence length that fits for an 8B model?
+
+## Where the time goes: 6·N·D
+
+A useful rule from the scaling-law papers: training a dense transformer costs about **6 × N × D FLOPs**, where N = parameters and D = training tokens (2 for the forward pass, 4 for the backward pass, per parameter per token). Divide by what your GPUs actually achieve and you get wall-clock time.
+
+The "actually achieve" part is **MFU (model FLOPs utilization)**: the fraction of the GPU's peak FLOPs you sustain. Good large-scale runs reach 35–55%. A naive single-GPU fine-tune can sit at 10–20%.
+
+<PyRunner
+  title="How long will this training run take?"
+  code={`
+def training_estimate(params_b, tokens_b, gpus, peak_tflops, mfu, price_per_gpu_hour, trainable_frac=1.0):
+    N = params_b * 1e9
+    D = tokens_b * 1e9
+    # LoRA: backward still flows through the frozen model, so it saves less compute than memory.
+    # Rough rule: forward (2) + backward for activations (2) + weight grads only for trainable (2 * frac)
+    flops = (4 + 2 * trainable_frac) * N * D
+    sustained = gpus * peak_tflops * 1e12 * mfu
+    seconds = flops / sustained
+    hours = seconds / 3600
+    return flops, hours, hours * gpus * price_per_gpu_hour
+
+runs = [
+    # name,                       params(B) tokens(B) gpus peakTF  mfu  $/gpu-h  trainable
+    ("LoRA 8B, 50M tok, 1xA100",     8,     0.05,     1,  312, 0.25,  1.6,    0.005),
+    ("Full FT 8B, 1B tok, 8xH100",   8,     1.0,      8,  989, 0.40,  2.5,    1.0),
+    ("Pretrain 1B, 20B tok, 8xH100", 1,     20,       8,  989, 0.40,  2.5,    1.0),
+    ("Pretrain 70B, 1.4T tok",       70,    1400,  1024,  989, 0.40,  2.5,    1.0),
+]
+
+for name, p, t, g, tf, mfu, price, frac in runs:
+    flops, hours, cost = training_estimate(p, t, g, tf, mfu, price, frac)
+    print(f"{name:32s} {flops:9.2e} FLOPs  {hours:9.1f} h  ~{cost:12,.0f} $")
+
+# Chinchilla rule of thumb: compute-optimal pretraining uses ~20 tokens per parameter
+print()
+for p in [1, 8, 70]:
+    print(f"Chinchilla-optimal tokens for {p}B params: ~{20 * p} B tokens")
+`}
+/>
+
+Exercises:
+
+- Llama 3 8B was trained on roughly 15 trillion tokens, far beyond "Chinchilla optimal". Add a row for it. Why would anyone train past the compute-optimal point? (Hint: who pays for inference?)
+- Your LoRA run on one A100 reports 1,800 tokens/s. Back out the MFU it implies. Is it good?
+
+<Lab id="finetuning-training-infra-qlora" title="QLoRA fine-tune a small model and serve the adapter" level="intermediate" time="90 min" env="Colab T4 (free) or any GPU with 16 GB+; a GPU with vLLM for step 4">
+
+<NoGpu title="Three ways to do this lab without your own GPU">
+
+**1. Free notebook GPU (closest to the lab).** The lab is designed for a free **Colab or Kaggle T4**. Run Steps 1–3 as notebook cells (`!pip install ...`, then `!python train.py`; for Step 3 run `!nvidia-smi` in a cell during training, or use the notebook's resource panel). Step 4 also works there: start vLLM in the background with `--dtype half` and query it with `curl localhost:8000` from another cell.
+
+**2. Apple Silicon Mac: MLX.** `bitsandbytes` 4-bit needs CUDA, but [mlx-lm](https://github.com/ml-explore/mlx-lm) can LoRA-tune small models on M-series chips:
+
+```bash
+uv pip install mlx-lm
+# data/ needs train.jsonl and valid.jsonl (chat or {"text": ...} records; see the mlx-lm LoRA docs)
+mlx_lm.lora --model Qwen/Qwen2.5-0.5B-Instruct --train --data ./data --iters 200
+mlx_lm.generate --model Qwen/Qwen2.5-0.5B-Instruct --adapter-path ./adapters --prompt "What is a KV cache?"
+```
+
+Watch memory in Activity Monitor instead of `nvidia-smi`. Flags change between releases, so check `mlx_lm.lora --help`.
+
+**3. Plain CPU: tiny model, plain LoRA.** In `train.py`, drop `quantization_config` (QLoRA needs CUDA), switch `base` to `HuggingFaceTB/SmolLM2-135M-Instruct`, use `split="train[:300]"`, and in `SFTConfig` set `fp16=False`, `max_steps=60`, `per_device_train_batch_size=2`. It takes minutes, not seconds per step, but everything that matters for infra is real: adapter size, checkpoints, optimizer state, resuming.
+
+**Serving the adapter without vLLM:** convert it with llama.cpp's `convert_lora_to_gguf.py`, then run `llama-server -m base.gguf --lora adapter.gguf`, or add `ADAPTER ./adapter.gguf` to an Ollama Modelfile. Script names and arguments move between versions, so check the llama.cpp and Ollama READMEs.
+
+</NoGpu>
+
+
+<Step n={1} title="Set up the environment">
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install torch transformers datasets peft trl bitsandbytes accelerate
+```
+
+</Step>
+
+<Step n={2} title="Train a LoRA adapter">
+
+Save as `train.py`. It uses TRL's `SFTTrainer` with a small chat dataset and a 0.5B model so it finishes quickly:
+
+```python
+import torch
+from datasets import load_dataset
+from peft import LoraConfig
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+from trl import SFTConfig, SFTTrainer
+
+base = "Qwen/Qwen2.5-0.5B-Instruct"
+model = AutoModelForCausalLM.from_pretrained(
+    base,
+    quantization_config=BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.float16,
+    ),
+)
+
+dataset = load_dataset("trl-lib/Capybara", split="train[:2000]")
+
+trainer = SFTTrainer(
+    model=model,
+    train_dataset=dataset,
+    peft_config=LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05,
+                           target_modules="all-linear", task_type="CAUSAL_LM"),
+    args=SFTConfig(
+        output_dir="qwen-lora",
+        per_device_train_batch_size=4,
+        gradient_accumulation_steps=4,
+        gradient_checkpointing=True,
+        num_train_epochs=1,
+        learning_rate=2e-4,
+        logging_steps=10,
+        save_steps=50,
+        fp16=True,          # T4 has no bf16; use bf16=True on A100/H100/4090
+        report_to="none",
+    ),
+)
+trainer.train()
+trainer.save_model("qwen-lora")
+```
+
+```bash
+python train.py
+```
+
+</Step>
+
+<Step n={3} title="Watch the machine while it trains">
+
+In a second terminal: `nvidia-smi --query-gpu=utilization.gpu,memory.used,power.draw --format=csv -l 2`. Record peak memory and average GPU utilization. Compare peak memory with the calculator's prediction.
+
+</Step>
+
+<Step n={4} title="Serve the adapter with vLLM">
+
+Copy `qwen-lora/` to your GPU server (if different) and start vLLM with LoRA support:
+
+```bash
+vllm serve Qwen/Qwen2.5-0.5B-Instruct \
+  --enable-lora \
+  --lora-modules capybara=./qwen-lora \
+  --max-lora-rank 16
+```
+
+Now `GET /v1/models` lists both the base model and `capybara`. Send the same prompt to each and compare.
+
+</Step>
+
+<Hint>
+If you hit OOM on a T4, lower `per_device_train_batch_size` to 2 and raise `gradient_accumulation_steps` to 8. The effective batch (4 × 4 = 16) stays the same; only peak memory changes. If `trl` complains about an argument, check its version: the SFTConfig fields move between releases (`max_seq_length` was renamed `max_length`, for example).
+</Hint>
+
+<Solution>
+
+Expected ballpark on a T4: a few hundred MB for the 4-bit base, a few GB peak with activations, and 10–25 minutes for 2,000 examples. The adapter directory contains `adapter_config.json` and `adapter_model.safetensors` (a few tens of MB for r = 16 with all-linear targets).
+
+Calling the adapter through the OpenAI-compatible API:
+
+```bash
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "capybara",
+  "messages": [{"role": "user", "content": "Explain what a KV cache is in two sentences."}],
+  "max_tokens": 120
+}'
+```
+
+Infra takeaway: one base model in GPU memory can serve many adapters, one per customer or task, and vLLM batches requests for different adapters together. That's far cheaper than one deployment per fine-tune. You can also merge the adapter into the base weights (`model.merge_and_unload()` in PEFT) if you only ever need one.
+
+</Solution>
+
+</Lab>
+
+## Training at scale: the infra view
+
+Once a model or its training data outgrows one GPU, you're in distributed training. The parallelism ideas are the same ones you met in module 11, applied to training:
+
+| Technique | Splits | Communication | Use when |
+|---|---|---|---|
+| **Data parallel (DDP)** | the batch | all-reduce gradients every step | model fits on one GPU |
+| **ZeRO-1/2/3, FSDP** | optimizer state, gradients, and/or weights across data-parallel GPUs | all-gather weights, reduce-scatter grads | model state doesn't fit on one GPU |
+| **Tensor parallel** | each layer's matrices | all-reduce inside every layer | huge layers; needs NVLink, inside a node |
+| **Pipeline parallel** | groups of layers | send activations between stages | very deep models, across nodes |
+| **Context / sequence parallel** | the sequence | exchange attention blocks | very long contexts |
+| **Expert parallel** | MoE experts | all-to-all token routing | mixture-of-experts models |
+
+Big pretraining runs combine several ("3D/4D/5D parallelism"). For fine-tuning up to ~70B, **FSDP or DeepSpeed ZeRO-3 plus LoRA** covers most needs.
+
+### What the cluster needs
+
+- **Fast interconnect.** NVLink inside the node; InfiniBand or RoCE (400 Gb/s+ per GPU) between nodes. Gradient all-reduce happens every step; a slow network idles expensive GPUs.
+- **Storage that keeps up.** Data loading must outpace the GPUs, and checkpoints are huge: a full training checkpoint is ~16 bytes/param, so ~1.1 TB for a 70B model. Parallel filesystems (Lustre, GPFS, WEKA) or object storage with sharded async writes.
+- **A scheduler.** Training jobs are *gangs*: all 64 GPUs must start together or none should. Classic options:
+  - **Slurm**: the HPC default. `sbatch`, `srun`, partitions, fair-share queues. Most big labs still use it.
+  - **Kubernetes + gang scheduling**: Kueue, Volcano, or the Kubeflow Training Operator (PyTorchJob).
+  - **Ray**: Python-native, popular for RL and mixed train/serve pipelines (Ray Train, KubeRay).
+- **Experiment tracking.** Weights & Biases, MLflow, or TensorBoard: loss curves, configs, and which checkpoint came from which code.
+
+### Failures are normal at scale
+
+With thousands of GPUs, something breaks every few hours: a GPU throws Xid errors, a NIC flaps, a node hangs in NCCL. The Llama 3 paper reports hundreds of unexpected interruptions over a 54-day pretraining run, mostly hardware. So:
+
+- **Checkpoint often**, asynchronously, to durable storage. Measure the time to save and to restore.
+- **Make jobs resumable** from the last checkpoint automatically (data loader position included).
+- **Health-check nodes** before and during jobs; cordon bad ones and restart on spares.
+- **Watch for stragglers**: one slow GPU slows every synchronous step for everyone.
+
+<Lab id="finetuning-training-infra-resume" title="Kill a training run and resume it" level="intermediate" time="45 min" env="the setup from the previous lab">
+
+<NoGpu title="Works the same on CPU, MLX, or a notebook">
+
+Checkpoint and resume behaviour doesn't depend on the hardware. Use the CPU version of `train.py` from the previous box with `save_steps=10`. On a CPU you'll have plenty of time to inspect `checkpoint-10/` before killing the job. On Colab/Kaggle, "kill it hard" means **Runtime → Restart session**, which is also exactly what happens when a free session times out, so save `output_dir` to Google Drive or Kaggle's `/kaggle/working`. With MLX, `mlx_lm.lora` saves adapter checkpoints periodically and has a flag to resume from an adapter file (see `--help`).
+
+</NoGpu>
+
+
+The most important property of a training job at scale is that it survives being killed.
+
+<Step n={1} title="Start training with frequent checkpoints">
+
+Use `train.py` from the previous lab with `save_steps=20` and `save_total_limit=3`. Start it and let it pass two checkpoints (`qwen-lora/checkpoint-20`, `checkpoint-40`).
+
+</Step>
+
+<Step n={2} title="Kill it hard">
+
+```bash
+pkill -9 -f train.py
+```
+
+That simulates a node failure. Look at what's in `qwen-lora/checkpoint-40/`. Which files store the optimizer state, the scheduler, the RNG state?
+
+</Step>
+
+<Step n={3} title="Resume">
+
+Change the last lines to `trainer.train(resume_from_checkpoint=True)` and run again. Does the step counter continue from 40? Does the loss curve continue smoothly?
+
+</Step>
+
+<Step n={4} title="Measure the cost of checkpointing">
+
+Time how long each save takes and how big each checkpoint is. Now scale it: if a full (non-LoRA) checkpoint for a 70B model is ~1.1 TB and your storage writes 2 GB/s, how long is the GPU cluster paused per checkpoint if saving is synchronous?
+
+</Step>
+
+<Hint>
+Hugging Face Trainer checkpoints contain `optimizer.pt`, `scheduler.pt`, `rng_state.pth`, `trainer_state.json` and the adapter/model weights. `trainer_state.json` holds `global_step` and the log history.
+</Hint>
+
+<Solution>
+
+Resuming loads weights, optimizer and scheduler state and skips the data already seen, so `global_step` continues from 40 and the loss continues where it left off (small differences come from data loader shuffling and RNG).
+
+Back-of-envelope for step 4: 1.1 TB ÷ 2 GB/s ≈ 550 s ≈ 9 minutes per synchronous checkpoint. Checkpointing hourly would waste ~15% of cluster time. That's why large runs use **sharded** checkpoints (each GPU writes its own shard in parallel), **asynchronous** checkpointing (copy to CPU memory, keep training, write in the background), and fast parallel filesystems. PyTorch Distributed Checkpoint (DCP) supports both.
+
+</Solution>
+
+</Lab>
+
+## Serving fine-tuned models: the handoff
+
+Training's output becomes your inference input. Agree on a contract with the training team:
+
+- **Format:** safetensors, a pinned base model revision, a tokenizer and chat template that match.
+- **Adapters vs merged weights:** adapters for many variants on one base (multi-LoRA), merged weights for a single dedicated deployment (slightly faster, no adapter overhead).
+- **Quantization:** quantize *after* merging, then re-evaluate. Quality can shift.
+- **Evaluation gate:** no model ships without passing an automatic eval (`lm-evaluation-harness`, or your own task evals) and a canary.
+- **Registry:** every deployed model traces back to a training run, a dataset version and a commit.
+
+<Project stage="module 19" title="Serve your own adapter with tinyserve">
+
+The adapter you trained in the lab is a PEFT directory (`adapter_config.json` + `adapter_model.safetensors`). tinyserve can serve it with `--lora`, which **merges** it into the base weights at load time:
+
+```text
+W_merged = W + (lora_alpha / r) · B · A        (lora.py, ~100 lines)
+```
+
+```bash
+# the adapter must have been trained on exactly this base model
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --lora ./qwen-lora --port 8001 \
+  --served-model-name qwen-ft
+# tinyserve: merged LoRA adapter ./qwen-lora into N weight matrices
+```
+
+(On the CPU path, use your SmolLM2-135M adapter and `--model HuggingFaceTB/SmolLM2-135M-Instruct`. MLX adapters use a different file format, so convert them or retrain with PEFT.)
+
+1. **Did it work?** Ask the base model and the merged model the same questions from your training set. Compare against the `vllm serve --enable-lora` output from the lab: with greedy decoding they should agree closely. They won't match exactly for a QLoRA adapter, because it was trained against 4-bit weights but is merged into bf16 ones. Why does that small mismatch exist?
+2. **What did merging cost?** Benchmark base vs merged with `python -m tinyserve.bench`. Throughput should be identical: same shapes, same FLOPs. That's the strength of merging.
+3. **What did merging lose?** One adapter per process. vLLM's `--enable-lora` keeps A and B separate and applies a *different* adapter to each request in the same batch.
+
+**Stretch (a real systems problem):** implement unmerged multi-LoRA in tinyserve. Keep each adapter's A and B on the device, pick the adapter by the request's `model` name, and in each `nn.Linear` add `scale · B_i (A_i x)` per sequence. Start with a Python loop over sequences, measure it, then read the S-LoRA paper to see how batched kernels (SGMV/BGMV) remove that loop.
+
+</Project>
+
+<Curiosity>
+
+- Fine-tune the same adapter with `r=4`, `r=16` and `r=64`. How do adapter size, peak memory, training speed and output quality change? Is there a point where bigger rank stops helping?
+- vLLM can serve many LoRA adapters at once. What happens to throughput if every request in a batch uses a *different* adapter? Look up how vLLM and S-LoRA / Punica batch mixed adapters.
+- Why does gradient checkpointing make training ~30% slower but use so much less memory? Which part of the computation gets done twice?
+- Look at the `nvidia-smi` power draw during training vs during inference decode on the same GPU. Which one is closer to the power limit, and why?
+
+</Curiosity>
+
+<Notebook id="finetuning-training-infra-notes" prompt="Peak memory predicted vs measured, training time, adapter size, and what changed between base and fine-tuned outputs:" />
+
+<Quiz
+  id="finetuning-training-infra"
+  questions={[
+    {
+      q: "Roughly how many bytes per trainable parameter does mixed-precision AdamW training need, before activations?",
+      options: ["2", "4", "~16", "~64"],
+      answer: 2,
+      explain: "BF16 weights (2) + BF16 grads (2) + FP32 master weights (4) + Adam m and v (4 + 4) ≈ 16 bytes."
+    },
+    {
+      q: "Why does QLoRA fit large models on small GPUs?",
+      options: ["It trains fewer layers", "The frozen base is stored in 4-bit and only small LoRA matrices are trained with optimizer state", "It skips the backward pass", "It uses CPU memory for everything"],
+      answer: 1,
+      explain: "4-bit base weights shrink the biggest term; only the tiny adapter needs gradients and optimizer state."
+    },
+    {
+      q: "What does ZeRO-3 / full FSDP shard across data-parallel GPUs?",
+      options: ["Only the data", "Optimizer state only", "Optimizer state, gradients and the weights themselves", "Only activations"],
+      answer: 2,
+      explain: "Stage 1 shards optimizer state, stage 2 adds gradients, stage 3 (FSDP full sharding) adds parameters."
+    },
+    {
+      q: "Using 6·N·D, about how many FLOPs does training a 1B-parameter model on 20B tokens take?",
+      options: ["1.2 × 10^17", "1.2 × 10^20", "1.2 × 10^23", "6 × 10^9"],
+      answer: 1,
+      explain: "6 × 1e9 × 20e9 = 1.2e20 FLOPs. At 400 TFLOP/s sustained, that's about 3.5 GPU-days."
+    },
+    {
+      q: "Why do large training jobs need gang scheduling?",
+      options: ["To save power", "All ranks must start together; a partially started job just idles its GPUs waiting for the rest", "Kubernetes requires it", "It makes checkpoints smaller"],
+      answer: 1,
+      explain: "Synchronous distributed training can't make progress until every worker is up, so all-or-nothing placement avoids deadlocks and waste."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "LoRA: Low-Rank Adaptation of Large Language Models", url: "https://arxiv.org/abs/2106.09685", type: "paper", note: "The original LoRA paper." },
+    { title: "QLoRA: Efficient Finetuning of Quantized LLMs", url: "https://arxiv.org/abs/2305.14314", type: "paper", note: "NF4, double quantization, paged optimizers." },
+    { title: "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models", url: "https://arxiv.org/abs/1910.02054", type: "paper", note: "Where the 16 bytes/param accounting and sharding stages come from." },
+    { title: "The Ultra-Scale Playbook", url: "https://huggingface.co/spaces/nanotron/ultrascale-playbook", type: "book", note: "Free interactive book on every parallelism strategy, with real measurements." },
+    { title: "Hugging Face PEFT", url: "https://github.com/huggingface/peft", type: "repo", note: "LoRA and friends; the library under most fine-tuning tools." },
+    { title: "Unsloth", url: "https://github.com/unslothai/unsloth", type: "repo", note: "Fast, memory-efficient single-GPU fine-tuning with ready notebooks." },
+    { title: "PyTorch FSDP tutorial", url: "https://pytorch.org/tutorials/intermediate/FSDP_tutorial.html", type: "docs", note: "Sharded data parallel training from the source." }
+  ]}
+/>

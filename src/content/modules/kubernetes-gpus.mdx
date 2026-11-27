@@ -1,0 +1,494 @@
+## Why Kubernetes (and when not)
+
+So far you've run `vllm serve` on one machine. That's fine for one model and one team. Things change when you have several models, several teams, GPUs that fail, traffic that rises at 9 am and vanishes at night, and a security team that wants to know what's running where.
+
+Kubernetes gives you: declarative deployments, health checks and restarts, rolling updates, service discovery, autoscaling, quotas and a huge ecosystem. The cost is complexity. If you have one GPU box and one model, a systemd unit or `docker compose` is a perfectly good answer.
+
+<Callout type="tip" title="You can learn most of this without a GPU">
+Everything about Deployments, probes, storage, Services and autoscaling works the same with a small CPU model. The labs give a **CPU path** (kind on your laptop) and a **GPU path** (a cloud node). Do the CPU path first.
+</Callout>
+
+## How a GPU gets into a pod
+
+A pod asking for a GPU looks innocent:
+
+```yaml
+resources:
+  limits:
+    nvidia.com/gpu: 1
+```
+
+Behind that one line is a chain of components, each of which can break:
+
+1. **NVIDIA driver** on the node (kernel module). Same as module 01.
+2. **NVIDIA Container Toolkit** configured as a runtime for containerd, so containers can see `/dev/nvidia*` and the driver libraries.
+3. **Device plugin** (a DaemonSet). It tells the kubelet "this node has 4 `nvidia.com/gpu`", and when a pod is scheduled, tells the runtime which GPU(s) to expose.
+4. **Scheduler** places the pod only on nodes with enough free `nvidia.com/gpu`. GPUs are integers: no `0.5` GPUs (sharing comes later).
+5. **GPU Feature Discovery** labels nodes with GPU model, memory, CUDA version (`nvidia.com/gpu.product=NVIDIA-H100-80GB-HBM3`), so you can target specific hardware.
+6. **DCGM exporter** exposes GPU metrics for Prometheus (module 15).
+
+The **NVIDIA GPU Operator** installs and manages all of these (optionally even the driver) with one Helm chart. Managed clouds (GKE, EKS, AKS) often pre-install the driver and device plugin on GPU node pools; read your provider's docs before installing the operator on top.
+
+```bash
+helm repo add nvidia https://helm.ngc.nvidia.com/nvidia && helm repo update
+helm install --wait gpu-operator nvidia/gpu-operator \
+  -n gpu-operator --create-namespace
+kubectl get pods -n gpu-operator
+kubectl describe node <gpu-node> | grep -A3 "nvidia.com/gpu"
+```
+
+### Steering pods to the right nodes
+
+GPU nodes are expensive, so keep non-GPU pods off them, and make GPU pods land on the right GPU type:
+
+- **Taints and tolerations.** Taint GPU nodes (`nvidia.com/gpu=present:NoSchedule`); only pods with a matching toleration land there. Many managed clouds add this taint automatically.
+- **Node selectors / affinity.** `nodeSelector: { nvidia.com/gpu.product: NVIDIA-L4 }` to pin a model to L4s.
+- **Priority classes.** Let production inference preempt batch jobs.
+
+### Sharing a GPU
+
+A 1B embedding model doesn't need a whole H100. Options:
+
+| Method | Isolation | Notes |
+|---|---|---|
+| **MIG** (Multi-Instance GPU) | Hardware: own memory and compute slices | A100/H100/H200/B200 only. e.g. `nvidia.com/mig-1g.10gb` resources |
+| **Time-slicing** | None: shared memory, interleaved compute | Device plugin advertises N "replicas" per GPU. One OOM can hurt neighbors |
+| **MPS** | Partial: concurrent kernels, memory limits | Better utilization than time-slicing for small workloads |
+
+For LLM servers, a dedicated GPU (or a MIG slice) is the safe default: engines like vLLM pre-allocate most of GPU memory at startup.
+
+## Deploying an LLM server properly
+
+A production-ish vLLM Deployment has a few parts that a toy one doesn't:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: vllm-qwen }
+  template:
+    metadata:
+      labels: { app: vllm-qwen }
+    spec:
+      tolerations:
+        - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.11.0   # pin a version; never :latest in prod
+          args: ["--model", "Qwen/Qwen2.5-1.5B-Instruct", "--max-model-len", "4096"]
+          env:
+            - name: HF_TOKEN
+              valueFrom: { secretKeyRef: { name: hf-token, key: token } }
+          ports: [{ containerPort: 8000, name: http }]
+          resources:
+            limits: { nvidia.com/gpu: 1, memory: 24Gi }
+            requests: { cpu: "4", memory: 16Gi }
+          volumeMounts:
+            - { name: model-cache, mountPath: /root/.cache/huggingface }
+            - { name: shm, mountPath: /dev/shm }
+          startupProbe:          # model download + load can take minutes
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 10
+            failureThreshold: 90 # up to 15 minutes
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 15
+            failureThreshold: 4
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: { claimName: hf-cache }
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 8Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen
+spec:
+  selector: { app: vllm-qwen }
+  ports: [{ port: 80, targetPort: 8000 }]
+```
+
+Why each piece matters:
+
+- **startupProbe with a long budget.** Without it, the liveness probe kills the pod while it's still downloading 16 GB of weights. Classic crash loop.
+- **Shared memory (`/dev/shm`).** Multi-GPU (NCCL) and some tokenizer workers need more than Docker's 64 MB default.
+- **Model cache volume.** Otherwise every restart re-downloads the model from Hugging Face.
+- **Pinned image tag.** vLLM moves fast; flags change between versions.
+
+### Model storage: the cold-start problem
+
+The slowest part of starting an LLM pod is usually **getting the weights onto the GPU**. A 70B BF16 model is ~140 GB. Rough timings:
+
+| Source | Throughput | 16 GB (8B) | 140 GB (70B) |
+|---|---|---|---|
+| Hugging Face over the internet | 50–200 MB/s | 1.5–5 min | 12–45 min |
+| Cloud object storage (S3/GCS) in-region | 0.5–2 GB/s | 10–30 s | 1–5 min |
+| Network PVC (EBS, PD, NFS) | 0.2–1 GB/s | 15–80 s | 2–12 min |
+| Local NVMe (node cache) | 2–7 GB/s | 3–8 s | 20–70 s |
+
+Options, from simplest to fastest: a shared ReadWriteMany PVC that's pre-populated, an init container that copies from object storage to local NVMe, a node-level cache DaemonSet, baking weights into the container image (works for small models; huge images are their own pain), and streaming loaders (e.g. Run:ai Model Streamer, supported by vLLM).
+
+## Autoscaling LLM servers
+
+The default Horizontal Pod Autoscaler scales on CPU. That's useless here: a vLLM pod's CPU is low whether it's idle or drowning. Scale on **what users feel**:
+
+- `vllm:num_requests_waiting`: requests queued in the engine. The best leading signal.
+- `vllm:num_requests_running` vs your `--max-num-seqs`: how full the batch is.
+- KV cache usage (`vllm:gpu_cache_usage_perc`, renamed `vllm:kv_cache_usage_perc` in newer versions).
+- Latency SLOs from your gateway, e.g. p90 TTFT.
+
+**KEDA** makes this easy: it reads a Prometheus query and drives the HPA for you, and it can scale to zero.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-qwen
+spec:
+  scaleTargetRef:
+    name: vllm-qwen
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  cooldownPeriod: 300
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-server.monitoring.svc
+        query: sum(vllm:num_requests_waiting{model_name="Qwen/Qwen2.5-1.5B-Instruct"})
+        threshold: "5"
+```
+
+<Callout type="warn" title="Scale-to-zero vs cold start">
+Scaling to zero saves money overnight, but the first request then waits for a node to appear (1–5 min on most clouds), the pod to start, and the model to load. For internal tools that's fine. For user-facing chat, keep `minReplicaCount: 1` or use a fallback (another model or an API) while capacity warms up.
+</Callout>
+
+Predict first: your service gets 4 req/s, each request takes ~6 s end to end, and each replica can run 16 sequences at once. How many replicas do you need to stay at 70% utilization? Then double the traffic: does the latency double too?
+
+<CapacitySim />
+
+The important lesson from the curve: latency is nearly flat until utilization gets high, then it shoots up. Autoscaler targets around 60–75% leave headroom for spikes **and** for the minutes it takes a new GPU replica to become ready.
+
+<PyRunner
+  title="Simulate an autoscaler with slow GPU cold starts"
+  code={`
+import math
+
+# Traffic (req/s) for each minute: quiet, then a morning spike
+traffic = [2]*10 + [4, 8, 14, 20, 24, 24, 22, 20, 18, 16] + [12]*10
+
+PER_REPLICA = 16 / 6.0   # replica capacity in req/s: 16 concurrent seqs / 6 s per request
+TARGET = 0.7             # autoscaler target utilization
+COLD_START_MIN = 4       # minutes from "scale up" to "ready" (node + pull + model load)
+
+ready = 1
+pending = []             # minutes at which pending replicas become ready
+queue = 0.0
+print("min  rps  ready  pending  queue  status")
+for t, rps in enumerate(traffic):
+    # replicas that finished starting
+    ready += sum(1 for p in pending if p == t)
+    pending = [p for p in pending if p > t]
+    # autoscaler decision
+    want = max(1, math.ceil(rps / (PER_REPLICA * TARGET)))
+    if want > ready + len(pending):
+        for _ in range(want - ready - len(pending)):
+            pending.append(t + COLD_START_MIN)
+    # serve one minute of traffic
+    capacity = ready * PER_REPLICA * 60
+    queue = max(0.0, queue + rps * 60 - capacity)
+    status = "OK" if queue == 0 else "BACKLOG (users waiting)"
+    print(f"{t:3d} {rps:4d} {ready:6d} {len(pending):8d} {int(queue):6d}  {status}")
+# Try: COLD_START_MIN = 1 (weights on local NVMe, warm node pool). Try TARGET = 0.5.
+`}
+/>
+
+## The ecosystem map
+
+You don't need all of these. Know what problem each one solves:
+
+| Project | What it does |
+|---|---|
+| **KServe** | Model-serving CRD (`InferenceService`) with a Hugging Face/vLLM runtime, autoscaling, canary rollouts, scale-to-zero (via Knative) |
+| **KubeRay / Ray Serve** | Run Ray clusters on k8s; Ray Serve for multi-model pipelines, vLLM multi-node |
+| **llm-d** | Kubernetes-native distributed inference on vLLM: prefix-aware routing, disaggregated prefill/decode |
+| **Gateway API Inference Extension** | Teaches Kubernetes gateways to route by model and by server load/KV cache, not just round-robin |
+| **Kueue** | Job queueing and quotas for batch/training workloads sharing a GPU pool |
+| **NVIDIA Dynamo / NIM** | NVIDIA's distributed serving framework and prepackaged model containers |
+| **Karpenter / cluster autoscaler** | Add and remove GPU nodes as pods need them |
+
+<Lab id="kubernetes-gpus-cpu-path" title="CPU path: serve a small LLM on kind" level="beginner" time="45 min" env="laptop with Docker, 8 GB+ RAM; kind, kubectl, helm">
+
+<Step n={1} title="Create a cluster">
+
+```bash
+kind create cluster --name llm
+kubectl get nodes
+```
+
+</Step>
+
+<Step n={2} title="Deploy Ollama with a model cache">
+
+Save this as `ollama.yaml` and `kubectl apply -f ollama.yaml`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: ollama-models }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 5Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: ollama }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: ollama } }
+  template:
+    metadata: { labels: { app: ollama } }
+    spec:
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          ports: [{ containerPort: 11434 }]
+          resources:
+            requests: { cpu: "2", memory: 2Gi }
+            limits: { memory: 4Gi }
+          readinessProbe:
+            httpGet: { path: /, port: 11434 }
+          volumeMounts: [{ name: models, mountPath: /root/.ollama }]
+      volumes:
+        - name: models
+          persistentVolumeClaim: { claimName: ollama-models }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ollama }
+spec:
+  selector: { app: ollama }
+  ports: [{ port: 11434, targetPort: 11434 }]
+```
+
+</Step>
+
+<Step n={3} title="Pull a model and call it through the Service">
+
+```bash
+kubectl exec deploy/ollama -- ollama pull qwen2.5:0.5b
+kubectl port-forward svc/ollama 11434:11434 &
+curl http://localhost:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"Say hi in 5 words"}]}'
+```
+
+</Step>
+
+<Step n={4} title="Break it on purpose">
+
+- Delete the pod (`kubectl delete pod -l app=ollama`). Is the model still there after it restarts? Why?
+- Set `limits.memory` to `512Mi` and pull a bigger model. What does `kubectl describe pod` say?
+- Scale to 2 replicas. Does the second replica start? (Hint: ReadWriteOnce.)
+
+</Step>
+
+<Hint>
+OOM-killed containers show `Reason: OOMKilled` and exit code 137 in `kubectl describe pod`. A ReadWriteOnce volume can be mounted by one node at a time; on single-node kind both pods can actually share it, which is exactly the kind of thing that breaks when you move to a real multi-node cluster.
+</Hint>
+
+<Solution>
+
+The model survives pod restarts because it lives on the PVC, not in the container filesystem. A too-small memory limit gets the container OOM-killed (exit code 137) when the model loads. For multiple replicas across nodes you need either ReadWriteMany storage, per-node caches, or each replica downloading its own copy; this is the same model-storage problem you'll face with GPUs, just smaller.
+
+</Solution>
+
+</Lab>
+
+<Lab id="kubernetes-gpus-gpu-path" title="GPU path: GPU Operator, vLLM and queue-based autoscaling" level="advanced" time="2–3 h" env="a k8s cluster with 1–2 GPU nodes (GKE/EKS/AKS node pool, or k3s on a rented GPU VM)">
+
+<NoGpu title="Fake the GPUs on kind and do everything except the CUDA part">
+
+You can't install the GPU Operator without NVIDIA hardware, but scheduling, taints, storage, probes and queue-based autoscaling don't need a real GPU. Do this lab on the kind cluster from the CPU path:
+
+1. **Make the node advertise 4 "GPUs"** as an extended resource ([Kubernetes docs](https://kubernetes.io/docs/tasks/administer-cluster/extended-resource-node/)):
+
+   ```bash
+   kubectl proxy &
+   NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+   curl -s -X PATCH -H "Content-Type: application/json-patch+json" \
+     --data '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"4"}]' \
+     http://localhost:8001/api/v1/nodes/$NODE/status
+   kubectl describe node $NODE | grep nvidia.com/gpu   # shows 4 in Capacity and Allocatable
+   kubectl taint nodes $NODE nvidia.com/gpu=present:NoSchedule
+   ```
+
+2. **Step 1 instead:** apply the `gpu-smoke` pod but swap the image for `busybox` and the command for `["sh","-c","echo scheduled on a GPU node"]`. It schedules because it requests `nvidia.com/gpu: 1` *and* tolerates the taint. Remove the toleration and watch it stay `Pending`.
+3. **Step 2 instead:** keep the Deployment's `nvidia.com/gpu: 1` limit and toleration, but run a CPU server: either the llama.cpp/Ollama container from the CPU lab, or [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim), which fakes vLLM's OpenAI API **and** its `vllm:*` metrics with latency you configure (check its README for the current image and flags). Scale to 5 replicas: one stays `Pending` with `Insufficient nvidia.com/gpu`, exactly like a full GPU cluster.
+4. **Step 3 works unchanged** against the simulator, because the KEDA query on `vllm:num_requests_waiting` sees the same metric names. Use a load generator (locust, k6, or a curl loop) instead of `vllm bench serve` if you don't want vLLM installed.
+
+**What you can't reproduce:** driver/toolkit installation, real model load and CUDA graph capture times, GPU memory OOMs, DCGM metrics. For a fuller fake with GPU nodes and metrics, try [run-ai/fake-gpu-operator](https://github.com/run-ai/fake-gpu-operator). Read the GPU Operator docs, and do the real version later in one short rented session.
+
+</NoGpu>
+
+
+<Step n={1} title="Verify the GPU plumbing">
+
+Install the GPU Operator (skip parts your cloud pre-installs), then run a test pod:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: { name: gpu-smoke }
+spec:
+  restartPolicy: Never
+  tolerations: [{ key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }]
+  containers:
+    - name: cuda
+      image: nvidia/cuda:12.4.1-base-ubuntu22.04
+      command: ["nvidia-smi"]
+      resources: { limits: { nvidia.com/gpu: 1 } }
+```
+
+`kubectl logs gpu-smoke` should print the familiar `nvidia-smi` table.
+
+</Step>
+
+<Step n={2} title="Deploy vLLM">
+
+Create the HF token secret and a PVC named `hf-cache`, then apply the Deployment and Service from this module. Watch startup with `kubectl logs -f deploy/vllm-qwen`. Time how long it takes from `kubectl apply` to Ready, then delete the pod and time it again.
+
+</Step>
+
+<Step n={3} title="Install Prometheus and KEDA, then autoscale on queue depth">
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo add kedacore https://kedacore.github.io/charts
+helm install prometheus prometheus-community/prometheus -n monitoring --create-namespace
+helm install keda kedacore/keda -n keda --create-namespace
+```
+
+Make Prometheus scrape the pod (annotation `prometheus.io/scrape: "true"`, `prometheus.io/port: "8000"`, `prometheus.io/path: /metrics` work with that chart's default config), apply the `ScaledObject` from above, then hammer the service with `vllm bench serve --request-rate 50` from a pod inside the cluster.
+
+</Step>
+
+<Hint>
+If the pod stays `Pending`, run `kubectl describe pod` and read Events: `Insufficient nvidia.com/gpu` means the device plugin isn't advertising GPUs (check the operator pods) or all GPUs are taken; `untolerated taint` means you forgot the toleration. If KEDA does nothing, run the PromQL query by hand in the Prometheus UI first.
+</Hint>
+
+<Solution>
+
+Expected observations: the first start is dominated by model download, the second (with the PVC cache) by loading weights onto the GPU and CUDA graph capture, usually tens of seconds for a small model. Under load, `vllm:num_requests_waiting` rises, KEDA scales to 2+ replicas, and new replicas stay `Pending` until a GPU is free (or a new node arrives via the cluster autoscaler). The time between "queue grew" and "new replica Ready" is your real scaling latency; compare it with the PyRunner simulation above.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 13" title="Containerize tinyserve and autoscale it on its queue">
+
+Deploy your own engine next to vLLM. A container image for the CPU path:
+
+```dockerfile
+# tinyserve/Dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+# CPU-only torch keeps the image ~1 GB instead of ~6 GB. For NVIDIA GPUs, start FROM a pytorch/pytorch CUDA image instead.
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+COPY pyproject.toml README.md ./
+COPY tinyserve ./tinyserve
+RUN pip install --no-cache-dir . && useradd -m app
+USER app
+ENV HF_HOME=/models
+EXPOSE 8000
+CMD ["python", "-m", "tinyserve.server", "--host", "0.0.0.0", "--port", "8000", \
+     "--model", "HuggingFaceTB/SmolLM2-135M-Instruct", "--max-num-seqs", "16"]
+```
+
+```bash
+docker build -t tinyserve:0.1 tinyserve/ && kind load docker-image tinyserve:0.1
+```
+
+In the Deployment, the parts that matter:
+
+- **`--host 0.0.0.0`.** The default `127.0.0.1` is unreachable from the Service. This is the classic first bug.
+- **Probes on `/health`.** tinyserve loads the model *before* it opens the port, so a `startupProbe` (generous `failureThreshold`) gates traffic until the weights are in memory. The `readinessProbe` and `livenessProbe` then hit the same endpoint.
+- **A volume at `/models`** (a PVC or `emptyDir`) so restarts don't re-download the weights.
+- **`resources.requests`/`limits`.** CPU and memory for the CPU path, or `nvidia.com/gpu: 1` (real or faked) for the GPU path.
+
+Then scale on tinyserve's own queue. Its metrics mirror vLLM's names, so the `ScaledObject` above changes in one line:
+
+```yaml
+        query: sum(tinyserve:num_requests_waiting)
+        threshold: "4"
+```
+
+Load it with `python -m tinyserve.bench --base-url http://<service>:8000/v1 --model HuggingFaceTB/SmolLM2-135M-Instruct --concurrency 64 --num-prompts 1000`, run from a pod in the cluster. Measure how long it takes from the queue growing to a new pod being Ready, and where that time goes: image pull, model load, probes. That number decides how early your autoscaler has to react.
+
+</Project>
+
+<Notebook id="kubernetes-gpus-notes" prompt="Cold start (first vs cached), what broke and why, time from queue growth to new replica Ready:" />
+
+<Curiosity>
+
+- What happens if you request `nvidia.com/gpu: 1` but set `CUDA_VISIBLE_DEVICES=1` in the pod's env? Which GPU does the process see?
+- Enable time-slicing in the GPU Operator (a ConfigMap with `replicas: 4`) and run two vLLM pods on one GPU, each with `--gpu-memory-utilization 0.4`. What happens to latency when both are busy? What happens if one uses 0.9?
+- Kubernetes Services round-robin requests. Why is that a bad fit for LLM servers with prefix caching? (Module 16 comes back to this.)
+- Roll out a new model version with a standard rolling update while under load. Do any requests fail? What would make the rollout zero-downtime?
+
+</Curiosity>
+
+<Quiz
+  id="kubernetes-gpus"
+  questions={[
+    {
+      q: "Which component tells the kubelet how many nvidia.com/gpu a node has?",
+      options: ["The CUDA toolkit", "The NVIDIA device plugin", "kube-proxy", "The Hugging Face CLI"],
+      answer: 1,
+      explain: "The device plugin advertises GPUs as an extended resource and maps allocated GPUs into containers."
+    },
+    {
+      q: "A vLLM pod restarts in a loop while downloading a large model. Most likely fix?",
+      options: ["Increase replicas", "Add a startupProbe with a long enough failure budget so liveness doesn't kill it during load", "Remove the Service", "Use a smaller node"],
+      answer: 1,
+      explain: "Liveness probes fire before the server is up. startupProbe holds them off until the model loads."
+    },
+    {
+      q: "Why is CPU utilization a poor autoscaling signal for LLM servers?",
+      options: ["CPU metrics aren't available in Kubernetes", "The work happens on the GPU; CPU stays low whether the server is idle or overloaded", "HPA can't read CPU", "It's too expensive to collect"],
+      answer: 1,
+      explain: "Scale on queue depth, running batch size, KV usage or latency instead."
+    },
+    {
+      q: "Your GPU replica takes 5 minutes to become ready. What does that imply for the autoscaler target?",
+      options: ["Target 100% utilization to save money", "Target lower utilization (more headroom) so existing replicas absorb spikes while new ones start", "Disable autoscaling", "It doesn't matter"],
+      answer: 1,
+      explain: "Slow cold starts mean you need spare capacity to survive the gap."
+    },
+    {
+      q: "Which sharing method gives hardware isolation of memory and compute on an H100?",
+      options: ["Time-slicing", "MIG", "Running two containers without limits", "CUDA_VISIBLE_DEVICES"],
+      answer: 1,
+      explain: "MIG partitions the GPU into isolated instances. Time-slicing shares memory with no isolation."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "NVIDIA GPU Operator documentation", url: "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/index.html", type: "docs", note: "Install, MIG, time-slicing, upgrades." },
+    { title: "Kubernetes: Schedule GPUs", url: "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/", type: "docs", note: "The official basics of device plugins and GPU resources." },
+    { title: "vLLM: Deploying with Kubernetes", url: "https://docs.vllm.ai/en/latest/deployment/k8s.html", type: "docs", note: "Reference manifests and Helm/production-stack options." },
+    { title: "KEDA Prometheus scaler", url: "https://keda.sh/docs/latest/scalers/prometheus/", type: "docs", note: "Autoscale on any PromQL query." },
+    { title: "KServe", url: "https://kserve.github.io/website/", type: "docs", note: "Model-serving CRDs with LLM runtimes." },
+    { title: "llm-d", url: "https://github.com/llm-d/llm-d", type: "repo", note: "Kubernetes-native distributed LLM inference, where the field is heading." },
+    { title: "Gateway API Inference Extension", url: "https://gateway-api-inference-extension.sigs.k8s.io/", type: "docs", note: "Model- and load-aware routing inside Kubernetes." }
+  ]}
+/>
