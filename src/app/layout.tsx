@@ -12,7 +12,7 @@ const mono = JetBrains_Mono({ variable: "--font-mono-face", subsets: ["latin"] }
 export const metadata: Metadata = {
   title: { default: "AI Infra Field Guide", template: "%s · AI Infra Field Guide" },
   description:
-    "A hands-on, curiosity-driven roadmap for software engineers learning AI infrastructure: GPUs, self-hosting LLMs, serving, Kubernetes, observability and cost.",
+    "A friendly, hands-on guide to AI infrastructure: how the machines behind AI work, learned through short lessons, browser simulators and labs. No GPU needed to start.",
 };
 
 const themeScript = `try{var t=localStorage.getItem("aiinfra:theme");if(t==="dark"||(!t&&matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark")}catch(e){}`;
@@ -35,7 +35,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <header className="sticky top-0 z-40 border-b border-line bg-bg/90 backdrop-blur">
           <div className="mx-auto flex h-14 max-w-7xl items-center gap-4 px-4">
             <Link href="/" className="flex items-center gap-2 font-semibold tracking-tight">
-              <span className="grid h-7 w-7 place-items-center rounded bg-fg font-mono text-[11px] font-bold text-bg">AI</span>
+              <span className="grid h-7 w-7 place-items-center rounded-lg bg-accent-soft font-mono text-[11px] font-bold text-accent">AI</span>
               <span className="hidden sm:inline">Infra Field Guide</span>
             </Link>
             <nav className="ml-2 flex items-center gap-1 overflow-x-auto text-sm">

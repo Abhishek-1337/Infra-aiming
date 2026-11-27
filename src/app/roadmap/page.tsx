@@ -94,7 +94,12 @@ export default function RoadmapPage() {
                   </Link>
                 ))}
             </div>
-            <div className="mt-4 rounded-md border-l-4 border-accent bg-accent-soft px-4 py-3 text-sm">{milestones[p.id]}</div>
+            <div className="mt-4 rounded-lg border border-accent bg-accent-soft px-4 py-3 text-sm">
+              <span className="mb-1 block font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
+                Phase milestone
+              </span>
+              {milestones[p.id]}
+            </div>
           </li>
         ))}
       </ol>
