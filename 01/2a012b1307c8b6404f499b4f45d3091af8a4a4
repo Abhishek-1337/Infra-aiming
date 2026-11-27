@@ -1,0 +1,1020 @@
+.gitignore
+  s_605d658b1dc107::t_246a8f3fcb611b 42-47
+README.md
+  s_605d658b1dc107::t_1f4a8872f978ce 1,3,7-12,15-31,35,37-39,41-42,44,46,48,50-58,60,62,64
+  s_605d658b1dc107::t_246a8f3fcb611b 5-6,32
+next.config.mjs
+  s_605d658b1dc107::t_2d5339388e305f 1-23
+package.json
+  s_605d658b1dc107::t_eff27a57350d56 12-16,19-21
+scripts/check-mdx.mjs
+  s_605d658b1dc107::t_5c38132cfafc16 1-7,9,11-15,18-29
+  s_605d658b1dc107::t_73e878538ac310 8
+  s_605d658b1dc107::t_1871f17a9ee1e3 10
+  s_605d658b1dc107::t_6975e24a33ad7a 16-17
+src/app/globals.css
+  s_605d658b1dc107::t_c7aeff7153d1ad 2-4,7-27,55-74,77-78,82-109,145-176
+  s_605d658b1dc107::t_7edfe5465b7e68 28-51
+  s_605d658b1dc107::t_0c51f418d6e880 110-144
+src/app/layout.tsx
+  s_605d658b1dc107::t_1682b756d8de16 2-6,9-10,13-15,18-22,24-28,30-61
+  s_605d658b1dc107::t_1871f17a9ee1e3 23
+src/app/learn/[slug]/page.tsx
+  s_605d658b1dc107::t_c91c09d3b55946 1-113
+src/app/page.tsx
+  s_605d658b1dc107::t_65ff36a203dd2a 1-22,26-68,70-73,75-106,108-115,117-127,135-143,145
+  s_605d658b1dc107::t_0f0d2a5b28274d 69,74
+  s_605d658b1dc107::t_02ffbf2d92ae28 128-134
+src/app/playground/page.tsx
+  s_605d658b1dc107::t_f13039c8669911 1-129
+src/app/project/page.tsx
+  s_605d658b1dc107::t_e2aaf26865542f 1-28
+src/app/resources/page.tsx
+  s_605d658b1dc107::t_eee64b1ca284ac 1-30,32-67,70-116
+  s_605d658b1dc107::t_246a8f3fcb611b 31,68-69
+src/app/roadmap/page.tsx
+  s_605d658b1dc107::t_d166bb7de22fa6 1-14,18-21,25-38,56-129
+  s_605d658b1dc107::t_0f0d2a5b28274d 15-17,22-24
+  s_605d658b1dc107::t_ba4396a9e6fa8d 39-55
+src/components/mdx/PyRunner.tsx
+  s_605d658b1dc107::t_47551f126bbffa 1-141
+src/components/mdx/blocks.tsx
+  s_605d658b1dc107::t_2f2f57f7735713 1,115
+  s_605d658b1dc107::t_2c04d681e03f77 2-85,126-174
+  s_605d658b1dc107::t_d8c6dcee1fd5c6 86-105
+  s_605d658b1dc107::t_3ae9e89a274c74 106-114,116,118-125
+src/components/mdx/interactive.tsx
+  s_605d658b1dc107::t_195646e45f2e89 1-224
+src/components/sims/BatchingSim.tsx
+  s_605d658b1dc107::t_d1177a0636ba27 1-155
+src/components/sims/CapacitySim.tsx
+  s_605d658b1dc107::t_561872219fe109 1-94
+src/components/sims/CostCalculator.tsx
+  s_605d658b1dc107::t_bc94626cc5436a 1-99
+src/components/sims/DecodeSpeedSim.tsx
+  s_605d658b1dc107::t_5ec849a62ddf92 1-86,88-90,92,101-105
+  s_605d658b1dc107::t_644920495f8081 87,91,93-100
+src/components/sims/ParallelismViz.tsx
+  s_605d658b1dc107::t_159402abd77f25 1-103
+src/components/sims/QuantExplorer.tsx
+  s_605d658b1dc107::t_034fc0ad8f7474 1-135
+src/components/sims/TrainingMemoryCalc.tsx
+  s_605d658b1dc107::t_69413bb25c06a2 1-121
+src/components/sims/VramCalculator.tsx
+  s_605d658b1dc107::t_56a7be00475b8e 1-124
+src/components/sims/kit.tsx
+  s_605d658b1dc107::t_c2243cfa9b50c0 1-380
+src/components/site/InlineScript.tsx
+  s_605d658b1dc107::t_7d05f6be507b9c 1-9
+src/components/site/ModuleStatus.tsx
+  s_605d658b1dc107::t_7d05f6be507b9c 1-30
+src/components/site/ProgressPill.tsx
+  s_605d658b1dc107::t_7d05f6be507b9c 1-15
+src/components/site/RoadmapProgress.tsx
+  s_605d658b1dc107::t_60a935e9044ab5 1-45
+src/components/site/ThemeToggle.tsx
+  s_605d658b1dc107::t_7d05f6be507b9c 1-22
+src/content/modules/build-engine-core.mdx
+  s_605d658b1dc107::t_7dcd34801438d3 1,3-470
+  s_605d658b1dc107::t_1871f17a9ee1e3 2
+src/content/modules/build-engine-memory.mdx
+  s_605d658b1dc107::t_01d4946e560cfe 1,3-409
+  s_605d658b1dc107::t_1871f17a9ee1e3 2
+src/content/modules/capstone.mdx
+  s_605d658b1dc107::t_c8c69c63b29c47 1,3-16,37-66,94-98,104,108-143,146,152-153,155-204,209,213-239,247-305,308-313,315-346,348-371,373-384,386-430
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_883695ae928edb 17-23,25-36,99-103,105-107,144-145,148-151,205-208,210-212,240-246,314,347
+  s_605d658b1dc107::t_3aaaba975602d7 24,147,154,306-307
+  s_605d658b1dc107::t_d756546dd366e9 67-93,372,385
+src/content/modules/cost-capacity.mdx
+  s_605d658b1dc107::t_9b4476f3d8d7d1 1,3-8,10-76,78-100,102-125,127-129,142-300,302-306,345-400
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 9,77,101,126,134,301
+  s_605d658b1dc107::t_958a892fa2748d 130-133,135-141
+  s_605d658b1dc107::t_d756546dd366e9 307-344
+src/content/modules/distributed-inference-networking.mdx
+  s_605d658b1dc107::t_0f972cbf9963ed 1,3-256,258-260,277-316,318-439,441-496
+  s_605d658b1dc107::t_1871f17a9ee1e3 2
+  s_605d658b1dc107::t_5c15b995f982dc 257,261-276
+  s_605d658b1dc107::t_9496074cf91362 317
+  s_605d658b1dc107::t_6385b1b9e395dc 440
+src/content/modules/finetuning-training-infra.mdx
+  s_605d658b1dc107::t_f5937b2f3c35a7 1,3-100,123-229,231-262,270-324,350-407
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3d527bbcd87775 101-122,263-269
+  s_605d658b1dc107::t_3aaaba975602d7 230
+  s_605d658b1dc107::t_d756546dd366e9 325-349
+src/content/modules/first-self-hosted-llm.mdx
+  s_605d658b1dc107::t_02d68930d3a1e3 1,3-88,95,102-168,189-255,257-275,305-361
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_23cc94874d54ae 89-94,96-101
+  s_605d658b1dc107::t_2bf087396f6b86 169-188
+  s_605d658b1dc107::t_3aaaba975602d7 256
+  s_605d658b1dc107::t_d756546dd366e9 276-304
+src/content/modules/gateways-rag-infra.mdx
+  s_605d658b1dc107::t_a9a9490601e972 1,3-68,70-352,386-392,394-443
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_6c02195a3e2b2e 69
+  s_605d658b1dc107::t_d756546dd366e9 353-385
+  s_605d658b1dc107::t_eec111fbf09b49 393
+src/content/modules/gpu-fundamentals.mdx
+  s_605d658b1dc107::t_56a1568f6926ab 1,3-131,133-138,153-194,196-202,224-227,229-316,319-323
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_894db5643d0870 132
+  s_605d658b1dc107::t_ca260d6d7e15c9 139-152
+  s_605d658b1dc107::t_0cd41bd0a41719 195,228,317-318
+  s_605d658b1dc107::t_6a3251fe96083f 203-223
+src/content/modules/gpu-programming-profiling.mdx
+  s_605d658b1dc107::t_9be4a2dc3737c1 1,3-141,143-449,451-499,501-634
+  s_605d658b1dc107::t_1871f17a9ee1e3 2
+  s_605d658b1dc107::t_b7351916c1cfe9 142
+  s_605d658b1dc107::t_8c34940f4b07b4 450
+  s_605d658b1dc107::t_d1ebf5863d20b8 500
+src/content/modules/gpu-sharing-virtualization.mdx
+  s_605d658b1dc107::t_295c7c24968047 1,3-116,121-140,143-162,164-306,327-506
+  s_605d658b1dc107::t_1871f17a9ee1e3 2
+  s_605d658b1dc107::t_9aa3e36aaed381 117-120,141-142,163
+  s_605d658b1dc107::t_124652c28408db 307-326
+src/content/modules/how-llm-inference-works.mdx
+  s_605d658b1dc107::t_02ce4cdfea98fd 1,3-206,208-220,242-302,326-382
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 207
+  s_605d658b1dc107::t_5e94011d733044 221-241
+  s_605d658b1dc107::t_d756546dd366e9 303-325
+src/content/modules/kubernetes-gpus.mdx
+  s_605d658b1dc107::t_265b01f3c202b5 1,3-27,29-316,342-394,437-442,444-494
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 28,443
+  s_605d658b1dc107::t_18b78d283579ba 317-341
+  s_605d658b1dc107::t_d756546dd366e9 395-436
+src/content/modules/linux-containers-drivers.mdx
+  s_605d658b1dc107::t_8aaab5364d79aa 1,3-107,109-111,130-197,221-318,320-369
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 108,319
+  s_605d658b1dc107::t_d9f46505a66985 112-129
+  s_605d658b1dc107::t_6927764c292a1e 198-220
+src/content/modules/multi-gpu.mdx
+  s_605d658b1dc107::t_b7a0880e590835 1,3-28,31-135,165-209,244-287,414-418,421-470
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_af576401d69561 29-30
+  s_605d658b1dc107::t_75332a064c3f1c 136-164
+  s_605d658b1dc107::t_82890730eaea1a 210-243
+  s_605d658b1dc107::t_17a3dd9ee7a20a 288-413
+  s_605d658b1dc107::t_3d0da48429b8f0 419-420
+src/content/modules/observability.mdx
+  s_605d658b1dc107::t_8bef74bdbee60d 1,3-94,96-121,123-144,146,177-257,265-350,392-448
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_8a6405a5b531fd 95,145
+  s_605d658b1dc107::t_3aaaba975602d7 122
+  s_605d658b1dc107::t_b0e16a9c61503a 147-176,258-264
+  s_605d658b1dc107::t_d756546dd366e9 351-391
+src/content/modules/orientation.mdx
+  s_605d658b1dc107::t_7485841f76bcc8 1-12,21-47,49-53,101-156,162,165-202,204-206
+  s_605d658b1dc107::t_874cf44e2b103e 13,15,17,98,157-161,163-164,203
+  s_605d658b1dc107::t_70e0f488bc83ee 14,16,18-20,62
+  s_605d658b1dc107::t_3aaaba975602d7 48,63
+  s_605d658b1dc107::t_7457f436d36aca 54-61,64-97,99-100
+src/content/modules/quantization.mdx
+  s_605d658b1dc107::t_3807f8797b58be 1,3-53,55-107,109-173,192-246,274-331
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 54
+  s_605d658b1dc107::t_c7636697e5047e 108
+  s_605d658b1dc107::t_288bb4da2ba591 174-191
+  s_605d658b1dc107::t_d756546dd366e9 247-273
+src/content/modules/scheduling-load-balancing.mdx
+  s_605d658b1dc107::t_98ca3f888a12e2 1,3-154,156-158,163,165-173,175-259,261-262,264-272,274-286,293,296-493,499,501,503-584
+  s_605d658b1dc107::t_1871f17a9ee1e3 2
+  s_605d658b1dc107::t_63061ec3db904c 155,159-162,164
+  s_605d658b1dc107::t_2e4982b5a17213 174
+  s_605d658b1dc107::t_cef7ab2960c2fe 260,273,287-292,295,494-498,500,502
+  s_605d658b1dc107::t_1cabf7ba9d517f 263,294
+src/content/modules/security-reliability.mdx
+  s_605d658b1dc107::t_fbf0b7d6d52a0f 1,3-134,136-229,232-234,236,261-328,359-416
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 135,235,239
+  s_605d658b1dc107::t_97cb560b97dbb7 230-231
+  s_605d658b1dc107::t_abfa61ff5b4c46 237-238,240-260
+  s_605d658b1dc107::t_d756546dd366e9 329-351,353-358
+  s_605d658b1dc107::t_5ec6bd72d9e87e 352
+src/content/modules/serving-performance.mdx
+  s_605d658b1dc107::t_0f06c0a883c2b3 1,3-108,110-208,210-212,235-296,313-360,385-442
+  s_605d658b1dc107::t_08e8ab53eb2afc 2
+  s_605d658b1dc107::t_3aaaba975602d7 109,209
+  s_605d658b1dc107::t_f33535b041412f 213-234
+  s_605d658b1dc107::t_2636f26988b3fd 297-312
+  s_605d658b1dc107::t_d756546dd366e9 361-384
+src/content/project.mdx
+  s_605d658b1dc107::t_726d9034dcbc1c 1-146
+src/lib/modules.ts
+  s_605d658b1dc107::t_a6427dd5d919b4 1-30,41,44-46,48-163,165,231-243,259,261-272,288-290,292-306,308-321,323-337,339-352,354-368,370-394
+  s_605d658b1dc107::t_87f3e18a29d852 31-40,42-43,47,164,166-230,244-258,260,273-287,291,307,322,338,353,369
+src/lib/progress.ts
+  s_605d658b1dc107::t_c4bfbfc5bcf217 1-83
+src/mdx-components.tsx
+  s_605d658b1dc107::t_35ea39ce37af12 1,3-22,25-43
+  s_605d658b1dc107::t_73e878538ac310 2,24
+  s_605d658b1dc107::t_979b6660a1fecb 23
+tinyserve/.gitignore
+  s_605d658b1dc107::t_6695d3e525514d 1-5
+tinyserve/README.md
+  s_605d658b1dc107::t_0f22b7325b355f 1-57,59,75-79,81-83,100-108
+  s_605d658b1dc107::t_8a62ae21d9f518 58,60-74,80
+  s_605d658b1dc107::t_3b3ab047a7c937 84-99
+  s_605d658b1dc107::t_7b898f9197428b 109-123
+tinyserve/RESULTS.md
+  s_605d658b1dc107::t_0f22b7325b355f 1-64
+  s_605d658b1dc107::t_7b898f9197428b 65-81
+  s_605d658b1dc107::t_a784dd30b1113b 82-111
+tinyserve/pyproject.toml
+  s_605d658b1dc107::t_a1f4d2275bb5c4 1-17,19-28
+  s_605d658b1dc107::t_f57fc4b6f67c82 18
+tinyserve/tests/conftest.py
+  s_605d658b1dc107::t_4ac2673d88e621 1-40
+tinyserve/tests/test_block_manager.py
+  s_605d658b1dc107::t_4ac2673d88e621 1-70
+tinyserve/tests/test_disagg.py
+  s_605d658b1dc107::t_f45bee7763c8d8 1-90
+tinyserve/tests/test_engine.py
+  s_605d658b1dc107::t_4ac2673d88e621 1-86
+tinyserve/tests/test_kernels.py
+  s_605d658b1dc107::t_451701ffc3871e 1-156
+tinyserve/tests/test_lora.py
+  s_605d658b1dc107::t_f72f90cdd4f5cd 1-82
+tinyserve/tests/test_metrics.py
+  s_605d658b1dc107::t_f72f90cdd4f5cd 1-64
+  s_605d658b1dc107::t_943e59f86b2069 65-66
+tinyserve/tests/test_policies.py
+  s_605d658b1dc107::t_b25b404d38f52b 1-102
+tinyserve/tests/test_router.py
+  s_605d658b1dc107::t_e8c5199cc8cb1a 1-27,34-120
+tinyserve/tests/test_security.py
+  s_605d658b1dc107::t_943e59f86b2069 1-103
+  s_605d658b1dc107::t_ad2594659dd4c1 104-130
+tinyserve/tests/test_server.py
+  s_605d658b1dc107::t_4ac2673d88e621 1-36
+tinyserve/tests/test_tp.py
+  s_605d658b1dc107::t_e0980772dc8b43 1-60
+tinyserve/tinyserve/__init__.py
+  s_605d658b1dc107::t_a1f4d2275bb5c4 1-3
+tinyserve/tinyserve/bench.py
+  s_605d658b1dc107::t_06a400c3bf7010 1-25,27-76,79-207,209-221
+  s_605d658b1dc107::t_4ac2673d88e621 26
+  s_605d658b1dc107::t_0a3848154a36a4 77-78,208
+tinyserve/tinyserve/block_manager.py
+  s_605d658b1dc107::t_d17021c8d5bfc9 1-128
+tinyserve/tinyserve/config.py
+  s_605d658b1dc107::t_a1f4d2275bb5c4 1-78
+tinyserve/tinyserve/cudagraph.py
+  s_605d658b1dc107::t_f3182d8735f58c 1-143
+tinyserve/tinyserve/disagg/__init__.py
+  s_605d658b1dc107::t_27db48f6c517c6 1-24
+tinyserve/tinyserve/disagg/decode_worker.py
+  s_605d658b1dc107::t_49e48a5e19086d 1-151
+tinyserve/tinyserve/disagg/prefill_worker.py
+  s_605d658b1dc107::t_36a6cd3b9eef90 1-156
+tinyserve/tinyserve/disagg/proxy.py
+  s_605d658b1dc107::t_87c3a607afb722 1-233
+tinyserve/tinyserve/disagg/wire.py
+  s_605d658b1dc107::t_cf04b22f7e71e4 1-32
+tinyserve/tinyserve/engine.py
+  s_605d658b1dc107::t_df71c93f7a2f1e 1-25,27-29,31-49,55-92,96-101,116-176,179-184,227-231,234-252,254-276,305-317
+  s_605d658b1dc107::t_cb3747b81d3d02 26,30,50-53,102-115,177-178,185-226,232-233,253
+  s_605d658b1dc107::t_b7ba19d764e338 54,93-95
+  s_605d658b1dc107::t_478d99918e1b73 277-304
+tinyserve/tinyserve/kernels/__init__.py
+  s_605d658b1dc107::t_4410b467e5ed3d 1-92
+tinyserve/tinyserve/kernels/cuda/Makefile
+  s_605d658b1dc107::t_79fc7bb102c9c0 1-22
+tinyserve/tinyserve/kernels/cuda/matmul.cu
+  s_605d658b1dc107::t_79fc7bb102c9c0 1-157
+tinyserve/tinyserve/kernels/cuda/vector_add.cu
+  s_605d658b1dc107::t_79fc7bb102c9c0 1-83
+tinyserve/tinyserve/kernels/fusion.py
+  s_605d658b1dc107::t_4410b467e5ed3d 1-8,10-21,27-29,31,40-57
+  s_605d658b1dc107::t_13ef3971e54ae8 9,22-26,30,32-39
+tinyserve/tinyserve/kernels/reference.py
+  s_605d658b1dc107::t_4410b467e5ed3d 1-28
+tinyserve/tinyserve/kernels/triton_kernels.py
+  s_605d658b1dc107::t_4410b467e5ed3d 1-90
+tinyserve/tinyserve/kv_cache.py
+  s_605d658b1dc107::t_2dbb532dbb9eb1 1-119
+tinyserve/tinyserve/loader.py
+  s_605d658b1dc107::t_a1f4d2275bb5c4 1-47,51-63,69-79
+  s_605d658b1dc107::t_8146f2754e5eb3 48-50,64-68
+tinyserve/tinyserve/lora.py
+  s_605d658b1dc107::t_6529729dcb6834 1-100,105-106
+  s_605d658b1dc107::t_80e54436011d39 101-104
+tinyserve/tinyserve/metrics.py
+  s_605d658b1dc107::t_9848544a3feeb5 1-136
+tinyserve/tinyserve/model.py
+  s_605d658b1dc107::t_6c746a37c04950 1-26,28-105,108-131,134-148,150-153,161-213,215-216,223-301
+  s_605d658b1dc107::t_2c09568bc3f1ab 27,132-133,149,154,157-160,214,217-222
+  s_605d658b1dc107::t_414b014f5bcb50 106-107
+  s_605d658b1dc107::t_96780fe0b63374 155-156
+tinyserve/tinyserve/policies.py
+  s_605d658b1dc107::t_938eeedf414dd7 1-18,20-31,34,36-38,40-110
+  s_605d658b1dc107::t_d1c909613b9c6d 19,32-33,35,39
+tinyserve/tinyserve/profiling.py
+  s_605d658b1dc107::t_3753031d4fe62a 1-140,144,148-170,174-186,188,191-204,206-207,209-211,215-216,219-224,226-230,232-242
+  s_605d658b1dc107::t_209f516964c26f 141-143,145
+  s_605d658b1dc107::t_3936ebc74b0215 146-147
+  s_605d658b1dc107::t_96780fe0b63374 171-173,187,189-190,205,208,225,231
+  s_605d658b1dc107::t_38d855a62740ff 212-214,217-218
+tinyserve/tinyserve/router.py
+  s_605d658b1dc107::t_c2e59efc6203db 1-366
+tinyserve/tinyserve/sampling.py
+  s_605d658b1dc107::t_299c6be8c05a01 1-31
+tinyserve/tinyserve/scheduler.py
+  s_605d658b1dc107::t_414b014f5bcb50 1-59,76-116,118-125,141-224
+  s_605d658b1dc107::t_b7ba19d764e338 60-75,117,126-140,225-228
+tinyserve/tinyserve/sequence.py
+  s_605d658b1dc107::t_299c6be8c05a01 1-70
+tinyserve/tinyserve/server.py
+  s_605d658b1dc107::t_915fdaa10c1085 1-11,19-24,26,29-32,36-38,41-43,45,51,57,63-70,73-81,93-129,140-142,144,146-148,160-163,165-170,172-179,182-186,188,192,194-196,198-222,225,234-236,251-266,272,274-278,286-305,325,327-328,330-338,344-384,387-394,414,463-470,472-479,483-487,499-507,511-515
+  s_605d658b1dc107::t_3e8d6c94db17e2 12-18,25,28,34-35,39-40,46-50,52-56,58-62,130-139,145,149-159,164,171,180-181,187,189-191,193,223-224,237-250,267-271,306-307,322-324,326,329,339-343,399-413,415-462,488-498,508-510
+  s_605d658b1dc107::t_9aadd3a1404989 27,44,71-72,82-92,143,273,279-285,385-386,471
+  s_605d658b1dc107::t_d681dac9e54078 33,308-310
+  s_605d658b1dc107::t_8634e634731d99 197,226-233
+  s_605d658b1dc107::t_ed122e1588b206 311-321
+  s_605d658b1dc107::t_1221dce7d1e9d1 395-398,480-482
+tinyserve/tinyserve/stages/s0_naive.py
+  s_605d658b1dc107::t_3892f512e153c6 1-46
+tinyserve/tinyserve/stages/s1_kvcache.py
+  s_605d658b1dc107::t_3892f512e153c6 1-54
+tinyserve/tinyserve/stages/s2_static_batch.py
+  s_605d658b1dc107::t_3892f512e153c6 1-85
+tinyserve/tinyserve/tp.py
+  s_605d658b1dc107::t_b05520e23bb92f 1-185,188-202,204-216,218-245
+  s_605d658b1dc107::t_a2d83f7f6b3359 203,217
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "autter_version": "3.10.1",
+  "base_commit_sha": "012a012b1307c8b6404f499b4f45d3091af8a4a4",
+  "branch": "main",
+  "prompts": {
+    "s_605d658b1dc107": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8cad046c-05e9-455f-8f5e-8831d48a74e3",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Abhishek-1337 <abhishekrinku4@gmail.com>",
+      "messages_url": "cas:2d878546dadf09d94e2ba136c155d9f26324519aea4dc6c9cf030d90806ff68e",
+      "total_additions": 19012,
+      "total_deletions": 429,
+      "accepted_lines": 18694,
+      "overriden_lines": 9
+    }
+  },
+  "sessions": {
+    "s_605d658b1dc107": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8cad046c-05e9-455f-8f5e-8831d48a74e3",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Abhishek-1337 <abhishekrinku4@gmail.com>",
+      "messages_url": "cas:2d878546dadf09d94e2ba136c155d9f26324519aea4dc6c9cf030d90806ff68e",
+      "stats": {
+        "total_additions": 19012,
+        "total_deletions": 429,
+        "accepted_lines": 18694,
+        "overriden_lines": 9,
+        "files": {
+          ".gitignore": {
+            "total_additions": 6,
+            "total_deletions": 0,
+            "accepted_lines": 6,
+            "overriden_lines": 0
+          },
+          "README.md": {
+            "total_additions": 50,
+            "total_deletions": 22,
+            "accepted_lines": 49,
+            "overriden_lines": 0
+          },
+          "next.config.mjs": {
+            "total_additions": 23,
+            "total_deletions": 0,
+            "accepted_lines": 23,
+            "overriden_lines": 0
+          },
+          "package.json": {
+            "total_additions": 8,
+            "total_deletions": 1,
+            "accepted_lines": 8,
+            "overriden_lines": 0
+          },
+          "scripts/check-mdx.mjs": {
+            "total_additions": 33,
+            "total_deletions": 4,
+            "accepted_lines": 29,
+            "overriden_lines": 0
+          },
+          "src/app/globals.css": {
+            "total_additions": 183,
+            "total_deletions": 32,
+            "accepted_lines": 165,
+            "overriden_lines": 0
+          },
+          "src/app/layout.tsx": {
+            "total_additions": 53,
+            "total_deletions": 18,
+            "accepted_lines": 53,
+            "overriden_lines": 0
+          },
+          "src/app/learn/[slug]/page.tsx": {
+            "total_additions": 113,
+            "total_deletions": 0,
+            "accepted_lines": 113,
+            "overriden_lines": 0
+          },
+          "src/app/page.tsx": {
+            "total_additions": 149,
+            "total_deletions": 70,
+            "accepted_lines": 139,
+            "overriden_lines": 0
+          },
+          "src/app/playground/page.tsx": {
+            "total_additions": 129,
+            "total_deletions": 0,
+            "accepted_lines": 129,
+            "overriden_lines": 0
+          },
+          "src/app/project/page.tsx": {
+            "total_additions": 28,
+            "total_deletions": 0,
+            "accepted_lines": 28,
+            "overriden_lines": 0
+          },
+          "src/app/resources/page.tsx": {
+            "total_additions": 116,
+            "total_deletions": 0,
+            "accepted_lines": 116,
+            "overriden_lines": 0
+          },
+          "src/app/roadmap/page.tsx": {
+            "total_additions": 133,
+            "total_deletions": 4,
+            "accepted_lines": 129,
+            "overriden_lines": 0
+          },
+          "src/components/mdx/PyRunner.tsx": {
+            "total_additions": 141,
+            "total_deletions": 0,
+            "accepted_lines": 141,
+            "overriden_lines": 0
+          },
+          "src/components/mdx/blocks.tsx": {
+            "total_additions": 175,
+            "total_deletions": 1,
+            "accepted_lines": 173,
+            "overriden_lines": 1
+          },
+          "src/components/mdx/interactive.tsx": {
+            "total_additions": 224,
+            "total_deletions": 0,
+            "accepted_lines": 224,
+            "overriden_lines": 0
+          },
+          "src/components/sims/BatchingSim.tsx": {
+            "total_additions": 155,
+            "total_deletions": 0,
+            "accepted_lines": 155,
+            "overriden_lines": 0
+          },
+          "src/components/sims/CapacitySim.tsx": {
+            "total_additions": 94,
+            "total_deletions": 0,
+            "accepted_lines": 94,
+            "overriden_lines": 0
+          },
+          "src/components/sims/CostCalculator.tsx": {
+            "total_additions": 99,
+            "total_deletions": 0,
+            "accepted_lines": 99,
+            "overriden_lines": 0
+          },
+          "src/components/sims/DecodeSpeedSim.tsx": {
+            "total_additions": 111,
+            "total_deletions": 6,
+            "accepted_lines": 105,
+            "overriden_lines": 0
+          },
+          "src/components/sims/ParallelismViz.tsx": {
+            "total_additions": 103,
+            "total_deletions": 0,
+            "accepted_lines": 103,
+            "overriden_lines": 0
+          },
+          "src/components/sims/QuantExplorer.tsx": {
+            "total_additions": 135,
+            "total_deletions": 0,
+            "accepted_lines": 135,
+            "overriden_lines": 0
+          },
+          "src/components/sims/TrainingMemoryCalc.tsx": {
+            "total_additions": 121,
+            "total_deletions": 0,
+            "accepted_lines": 121,
+            "overriden_lines": 0
+          },
+          "src/components/sims/VramCalculator.tsx": {
+            "total_additions": 124,
+            "total_deletions": 0,
+            "accepted_lines": 124,
+            "overriden_lines": 0
+          },
+          "src/components/sims/kit.tsx": {
+            "total_additions": 380,
+            "total_deletions": 0,
+            "accepted_lines": 380,
+            "overriden_lines": 0
+          },
+          "src/components/site/InlineScript.tsx": {
+            "total_additions": 9,
+            "total_deletions": 0,
+            "accepted_lines": 9,
+            "overriden_lines": 0
+          },
+          "src/components/site/ModuleStatus.tsx": {
+            "total_additions": 30,
+            "total_deletions": 0,
+            "accepted_lines": 30,
+            "overriden_lines": 0
+          },
+          "src/components/site/ProgressPill.tsx": {
+            "total_additions": 15,
+            "total_deletions": 0,
+            "accepted_lines": 15,
+            "overriden_lines": 0
+          },
+          "src/components/site/RoadmapProgress.tsx": {
+            "total_additions": 45,
+            "total_deletions": 0,
+            "accepted_lines": 45,
+            "overriden_lines": 0
+          },
+          "src/components/site/ThemeToggle.tsx": {
+            "total_additions": 22,
+            "total_deletions": 0,
+            "accepted_lines": 22,
+            "overriden_lines": 0
+          },
+          "src/content/modules/build-engine-core.mdx": {
+            "total_additions": 472,
+            "total_deletions": 2,
+            "accepted_lines": 470,
+            "overriden_lines": 0
+          },
+          "src/content/modules/build-engine-memory.mdx": {
+            "total_additions": 411,
+            "total_deletions": 2,
+            "accepted_lines": 409,
+            "overriden_lines": 0
+          },
+          "src/content/modules/capstone.mdx": {
+            "total_additions": 440,
+            "total_deletions": 10,
+            "accepted_lines": 430,
+            "overriden_lines": 0
+          },
+          "src/content/modules/cost-capacity.mdx": {
+            "total_additions": 408,
+            "total_deletions": 8,
+            "accepted_lines": 400,
+            "overriden_lines": 0
+          },
+          "src/content/modules/distributed-inference-networking.mdx": {
+            "total_additions": 510,
+            "total_deletions": 14,
+            "accepted_lines": 496,
+            "overriden_lines": 0
+          },
+          "src/content/modules/finetuning-training-infra.mdx": {
+            "total_additions": 410,
+            "total_deletions": 3,
+            "accepted_lines": 407,
+            "overriden_lines": 0
+          },
+          "src/content/modules/first-self-hosted-llm.mdx": {
+            "total_additions": 370,
+            "total_deletions": 9,
+            "accepted_lines": 361,
+            "overriden_lines": 0
+          },
+          "src/content/modules/gateways-rag-infra.mdx": {
+            "total_additions": 447,
+            "total_deletions": 4,
+            "accepted_lines": 443,
+            "overriden_lines": 0
+          },
+          "src/content/modules/gpu-fundamentals.mdx": {
+            "total_additions": 330,
+            "total_deletions": 7,
+            "accepted_lines": 323,
+            "overriden_lines": 0
+          },
+          "src/content/modules/gpu-programming-profiling.mdx": {
+            "total_additions": 639,
+            "total_deletions": 5,
+            "accepted_lines": 634,
+            "overriden_lines": 0
+          },
+          "src/content/modules/gpu-sharing-virtualization.mdx": {
+            "total_additions": 519,
+            "total_deletions": 13,
+            "accepted_lines": 506,
+            "overriden_lines": 0
+          },
+          "src/content/modules/how-llm-inference-works.mdx": {
+            "total_additions": 385,
+            "total_deletions": 3,
+            "accepted_lines": 382,
+            "overriden_lines": 0
+          },
+          "src/content/modules/kubernetes-gpus.mdx": {
+            "total_additions": 498,
+            "total_deletions": 4,
+            "accepted_lines": 494,
+            "overriden_lines": 0
+          },
+          "src/content/modules/linux-containers-drivers.mdx": {
+            "total_additions": 373,
+            "total_deletions": 4,
+            "accepted_lines": 369,
+            "overriden_lines": 0
+          },
+          "src/content/modules/multi-gpu.mdx": {
+            "total_additions": 474,
+            "total_deletions": 4,
+            "accepted_lines": 470,
+            "overriden_lines": 0
+          },
+          "src/content/modules/observability.mdx": {
+            "total_additions": 453,
+            "total_deletions": 5,
+            "accepted_lines": 448,
+            "overriden_lines": 0
+          },
+          "src/content/modules/orientation.mdx": {
+            "total_additions": 225,
+            "total_deletions": 19,
+            "accepted_lines": 206,
+            "overriden_lines": 0
+          },
+          "src/content/modules/quantization.mdx": {
+            "total_additions": 335,
+            "total_deletions": 4,
+            "accepted_lines": 331,
+            "overriden_lines": 0
+          },
+          "src/content/modules/scheduling-load-balancing.mdx": {
+            "total_additions": 600,
+            "total_deletions": 16,
+            "accepted_lines": 584,
+            "overriden_lines": 0
+          },
+          "src/content/modules/security-reliability.mdx": {
+            "total_additions": 423,
+            "total_deletions": 7,
+            "accepted_lines": 416,
+            "overriden_lines": 0
+          },
+          "src/content/modules/serving-performance.mdx": {
+            "total_additions": 446,
+            "total_deletions": 4,
+            "accepted_lines": 442,
+            "overriden_lines": 0
+          },
+          "src/content/project.mdx": {
+            "total_additions": 146,
+            "total_deletions": 0,
+            "accepted_lines": 146,
+            "overriden_lines": 0
+          },
+          "src/lib/modules.ts": {
+            "total_additions": 406,
+            "total_deletions": 12,
+            "accepted_lines": 394,
+            "overriden_lines": 0
+          },
+          "src/lib/progress.ts": {
+            "total_additions": 83,
+            "total_deletions": 0,
+            "accepted_lines": 83,
+            "overriden_lines": 0
+          },
+          "src/mdx-components.tsx": {
+            "total_additions": 45,
+            "total_deletions": 2,
+            "accepted_lines": 43,
+            "overriden_lines": 0
+          },
+          "tinyserve/.gitignore": {
+            "total_additions": 5,
+            "total_deletions": 0,
+            "accepted_lines": 5,
+            "overriden_lines": 0
+          },
+          "tinyserve/README.md": {
+            "total_additions": 128,
+            "total_deletions": 5,
+            "accepted_lines": 123,
+            "overriden_lines": 0
+          },
+          "tinyserve/RESULTS.md": {
+            "total_additions": 111,
+            "total_deletions": 0,
+            "accepted_lines": 111,
+            "overriden_lines": 0
+          },
+          "tinyserve/pyproject.toml": {
+            "total_additions": 29,
+            "total_deletions": 1,
+            "accepted_lines": 28,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/conftest.py": {
+            "total_additions": 40,
+            "total_deletions": 0,
+            "accepted_lines": 40,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_block_manager.py": {
+            "total_additions": 70,
+            "total_deletions": 0,
+            "accepted_lines": 70,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_disagg.py": {
+            "total_additions": 90,
+            "total_deletions": 0,
+            "accepted_lines": 90,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_engine.py": {
+            "total_additions": 86,
+            "total_deletions": 0,
+            "accepted_lines": 86,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_kernels.py": {
+            "total_additions": 156,
+            "total_deletions": 0,
+            "accepted_lines": 156,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_lora.py": {
+            "total_additions": 82,
+            "total_deletions": 0,
+            "accepted_lines": 82,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_metrics.py": {
+            "total_additions": 69,
+            "total_deletions": 3,
+            "accepted_lines": 66,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_policies.py": {
+            "total_additions": 103,
+            "total_deletions": 0,
+            "accepted_lines": 102,
+            "overriden_lines": 1
+          },
+          "tinyserve/tests/test_router.py": {
+            "total_additions": 116,
+            "total_deletions": 0,
+            "accepted_lines": 114,
+            "overriden_lines": 5
+          },
+          "tinyserve/tests/test_security.py": {
+            "total_additions": 130,
+            "total_deletions": 0,
+            "accepted_lines": 130,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_server.py": {
+            "total_additions": 36,
+            "total_deletions": 0,
+            "accepted_lines": 36,
+            "overriden_lines": 0
+          },
+          "tinyserve/tests/test_tp.py": {
+            "total_additions": 60,
+            "total_deletions": 0,
+            "accepted_lines": 60,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/__init__.py": {
+            "total_additions": 3,
+            "total_deletions": 0,
+            "accepted_lines": 3,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/bench.py": {
+            "total_additions": 222,
+            "total_deletions": 1,
+            "accepted_lines": 221,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/block_manager.py": {
+            "total_additions": 128,
+            "total_deletions": 0,
+            "accepted_lines": 128,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/config.py": {
+            "total_additions": 78,
+            "total_deletions": 0,
+            "accepted_lines": 78,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/cudagraph.py": {
+            "total_additions": 143,
+            "total_deletions": 0,
+            "accepted_lines": 143,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/disagg/__init__.py": {
+            "total_additions": 24,
+            "total_deletions": 0,
+            "accepted_lines": 24,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/disagg/decode_worker.py": {
+            "total_additions": 151,
+            "total_deletions": 0,
+            "accepted_lines": 151,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/disagg/prefill_worker.py": {
+            "total_additions": 156,
+            "total_deletions": 0,
+            "accepted_lines": 156,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/disagg/proxy.py": {
+            "total_additions": 233,
+            "total_deletions": 0,
+            "accepted_lines": 233,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/disagg/wire.py": {
+            "total_additions": 32,
+            "total_deletions": 0,
+            "accepted_lines": 32,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/engine.py": {
+            "total_additions": 347,
+            "total_deletions": 30,
+            "accepted_lines": 317,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/__init__.py": {
+            "total_additions": 92,
+            "total_deletions": 0,
+            "accepted_lines": 92,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/cuda/Makefile": {
+            "total_additions": 22,
+            "total_deletions": 0,
+            "accepted_lines": 22,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/cuda/matmul.cu": {
+            "total_additions": 157,
+            "total_deletions": 0,
+            "accepted_lines": 157,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/cuda/vector_add.cu": {
+            "total_additions": 83,
+            "total_deletions": 0,
+            "accepted_lines": 83,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/fusion.py": {
+            "total_additions": 60,
+            "total_deletions": 3,
+            "accepted_lines": 57,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/reference.py": {
+            "total_additions": 28,
+            "total_deletions": 0,
+            "accepted_lines": 28,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kernels/triton_kernels.py": {
+            "total_additions": 90,
+            "total_deletions": 0,
+            "accepted_lines": 90,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/kv_cache.py": {
+            "total_additions": 119,
+            "total_deletions": 0,
+            "accepted_lines": 119,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/loader.py": {
+            "total_additions": 80,
+            "total_deletions": 1,
+            "accepted_lines": 79,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/lora.py": {
+            "total_additions": 108,
+            "total_deletions": 2,
+            "accepted_lines": 106,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/metrics.py": {
+            "total_additions": 136,
+            "total_deletions": 0,
+            "accepted_lines": 136,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/model.py": {
+            "total_additions": 308,
+            "total_deletions": 7,
+            "accepted_lines": 301,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/policies.py": {
+            "total_additions": 113,
+            "total_deletions": 3,
+            "accepted_lines": 110,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/profiling.py": {
+            "total_additions": 254,
+            "total_deletions": 12,
+            "accepted_lines": 242,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/router.py": {
+            "total_additions": 366,
+            "total_deletions": 0,
+            "accepted_lines": 366,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/sampling.py": {
+            "total_additions": 31,
+            "total_deletions": 0,
+            "accepted_lines": 31,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/scheduler.py": {
+            "total_additions": 228,
+            "total_deletions": 0,
+            "accepted_lines": 228,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/sequence.py": {
+            "total_additions": 70,
+            "total_deletions": 0,
+            "accepted_lines": 70,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/server.py": {
+            "total_additions": 556,
+            "total_deletions": 41,
+            "accepted_lines": 515,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/stages/s0_naive.py": {
+            "total_additions": 46,
+            "total_deletions": 0,
+            "accepted_lines": 46,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/stages/s1_kvcache.py": {
+            "total_additions": 54,
+            "total_deletions": 0,
+            "accepted_lines": 54,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/stages/s2_static_batch.py": {
+            "total_additions": 85,
+            "total_deletions": 0,
+            "accepted_lines": 85,
+            "overriden_lines": 0
+          },
+          "tinyserve/tinyserve/tp.py": {
+            "total_additions": 243,
+            "total_deletions": 1,
+            "accepted_lines": 243,
+            "overriden_lines": 2
+          }
+        }
+      }
+    }
+  },
+  "integrity": {"v":1,"commit":"012a012b1307c8b6404f499b4f45d3091af8a4a4","tree":"4bfb375e98722fc9b514c332bc753342631dca0e","files":{".gitignore":"3ee503c549aea7564f2310cb89f031ae6fc88bd5","README.md":"f09aeb3fb936b8b0abf3d64745a198cb70b46e59","next.config.mjs":"9d2aba6f75e38177ffd1813acfc991acf6900324","package.json":"70da50f94ad7b406383ba223e3123f6562a9939c","scripts/check-mdx.mjs":"3e9d913a2a127e30e0b657629d709a31babd9f7c","src/app/globals.css":"2fe109aab30df8242b47c9bec1ac098f02d7716c","src/app/layout.tsx":"6aac973d7b25fe99258fc17918e016ed2f0f9448","src/app/learn/[slug]/page.tsx":"c04725c9fe0b67acb820e2103e299da885079a82","src/app/page.tsx":"a7fb44c5a3d72e11990788077993efbb7e255864","src/app/playground/page.tsx":"733131ba78855cae9ab26b95d9d888e563268f7d","src/app/project/page.tsx":"b843f316d9d710841ed341b93ee572cdd24d4ee2","src/app/resources/page.tsx":"c26812d879de2848f599ef838125d369747648c9","src/app/roadmap/page.tsx":"76583cab1783f63fc2faa211e9908f5058448ac2","src/components/mdx/PyRunner.tsx":"d31b81094d5bb02ac2a12fadf91521c9e56e8913","src/components/mdx/blocks.tsx":"07248df2b5a3ce495399203fcbced3f8d94e865f","src/components/mdx/interactive.tsx":"4d2a7241cee08027e1984bf139de755a500a3516","src/components/sims/BatchingSim.tsx":"8d49985f32b40177ad9edba0d6dd91e964751aa2","src/components/sims/CapacitySim.tsx":"c42c56d98917929aab382b0f6d34ce35594441e5","src/components/sims/CostCalculator.tsx":"7baef1debbf874f2198bf119346ccfe6606f9b5c","src/components/sims/DecodeSpeedSim.tsx":"f5c99213920d78ba968503d4db72164516c9e516","src/components/sims/ParallelismViz.tsx":"233ebda805414938f3acfa63f8e8448c10dd8ae5","src/components/sims/QuantExplorer.tsx":"ee667db057513cc6690baa3a7d4af7e44fc51744","src/components/sims/TrainingMemoryCalc.tsx":"41cb9c04eaabe509311a1f07825c8c3a38588cdd","src/components/sims/VramCalculator.tsx":"ebd61eb7f7486948b084c3f3cad49954122d50ba","src/components/sims/kit.tsx":"aa38994300aeee12055f73080b2e8810f72fc977","src/components/site/InlineScript.tsx":"db49deaaf55fac926f141d1825b8b3aacb2ad91d","src/components/site/ModuleStatus.tsx":"408d0a7ed6a61b0eafeeddb19d87f39f79898dbb","src/components/site/ProgressPill.tsx":"c2378dabf34271850eaf2404dc8e377db70a6e59","src/components/site/RoadmapProgress.tsx":"c2653c352c9caadc4057b54cc2b3ff2cc3985aeb","src/components/site/ThemeToggle.tsx":"f3696ed71380b8b175e0412323439058871a6793","src/content/modules/build-engine-core.mdx":"9ef9434bd7b16e08dda7e083c2deb41c8ed65b27","src/content/modules/build-engine-memory.mdx":"4703bda9bc6f1efc1e1c55a1926a70e8ea2d16c6","src/content/modules/capstone.mdx":"bb965aa1bba9b3031aa4de696f7dda37aadfb1c8","src/content/modules/cost-capacity.mdx":"452ebbb60533d5992050c25a843060295874e771","src/content/modules/distributed-inference-networking.mdx":"57b7fa1057b5ff0bc25f6e4e8c48e93710098a61","src/content/modules/finetuning-training-infra.mdx":"c03b7a5f6139cc22307760757b4507f91504ef74","src/content/modules/first-self-hosted-llm.mdx":"f746a0cd7c40cffe988873efd10ac45422adf292","src/content/modules/gateways-rag-infra.mdx":"bbb1cfb591ce44a5060cb5090881af7aaa88ecf3","src/content/modules/gpu-fundamentals.mdx":"3e74ee66a88000d8c6eb511e7b625d6e19acb7ba","src/content/modules/gpu-programming-profiling.mdx":"dfb46b8b75d826e2ca62bb01646b90cdc33ea771","src/content/modules/gpu-sharing-virtualization.mdx":"5d92f9462bb503dc18b35353564938a4fdb45715","src/content/modules/how-llm-inference-works.mdx":"d83ebd2e2272fa7f1ce075a5d155727372e524fd","src/content/modules/kubernetes-gpus.mdx":"0d3a40943c2f008d5c3e5705d01bdf13b81e6748","src/content/modules/linux-containers-drivers.mdx":"4c316a60a03de2188c2fd7b62e2dc119847322b0","src/content/modules/multi-gpu.mdx":"d401de2ea9e243be60b01c77dd11db54a20889e6","src/content/modules/observability.mdx":"9e4de4b46301ef2f33f6672ed2ee2a4f2c18557c","src/content/modules/orientation.mdx":"2e08c7380e511c94d6bc5fbc2359f6137741028a","src/content/modules/quantization.mdx":"633ca3f2e4fa48e491671a2e6534d066a37f3820","src/content/modules/scheduling-load-balancing.mdx":"eb84d85f4fdf40a4aac6ddef717ec4625b3af1ad","src/content/modules/security-reliability.mdx":"4ef522249a18c59fe88ad8c24e5f3b2455908f2f","src/content/modules/serving-performance.mdx":"d94534c5faecad6bab2923fb60ec5e73cbcc7972","src/content/project.mdx":"a9783ea7514abd3ab18da7e148d52a20ea426f73","src/lib/modules.ts":"b8cf1c8642ec3547274b74c41db41d81c61b3989","src/lib/progress.ts":"829101486e81809322a0c82c87fc7b15b7cac3d6","src/mdx-components.tsx":"be44e11962dcc64c4b5ac0302f59c37eab50fdeb","tinyserve/.gitignore":"51d9668f590174a0220ce1a0284cb0a7d7269872","tinyserve/README.md":"b542f5daa6e1945c516c64405cdbd8c052cd2968","tinyserve/RESULTS.md":"7812602e5dc23509cacbe9d9211c609986f9384b","tinyserve/pyproject.toml":"f1d9cd700981de15934522022a0afab6c74b1699","tinyserve/tests/conftest.py":"5433df8be8d86e4ec37615ff770e9d82984680a7","tinyserve/tests/test_block_manager.py":"5fdb16628c502a44ed9ac12039d240b6d96800df","tinyserve/tests/test_disagg.py":"aa81657cd3a637dc0c34157b03320720e904620f","tinyserve/tests/test_engine.py":"5c47acd743b5a94a85870811baf6b31c3cc9cb0c","tinyserve/tests/test_kernels.py":"eeafe2b71856de2f16dc624978105dbe5c564728","tinyserve/tests/test_lora.py":"acdbb8083cb6eda2b25c65abb9538aa6026d81d9","tinyserve/tests/test_metrics.py":"8ab52b4c5732c491e2f7863742908806c68ec1d2","tinyserve/tests/test_policies.py":"b09f9278312b2b5c68c225da84898b543fbe589a","tinyserve/tests/test_router.py":"8ae17127180fc26d9cdff316ff9310abf0d8d4dd","tinyserve/tests/test_security.py":"c276d26763ea4a6a7b93e57cee8168865ff274e7","tinyserve/tests/test_server.py":"576f94130577c6dc8f55b2e1442fb3331397d18e","tinyserve/tests/test_tp.py":"5a9ddb484ea7f316143050f7ea005647a6a615d6","tinyserve/tinyserve/__init__.py":"1bbab6e1b5a3ff252b90830000d621a6a0568a95","tinyserve/tinyserve/bench.py":"b88b3a473a8ceca28d3020b497809d0c27e35b1c","tinyserve/tinyserve/block_manager.py":"5ca9e3086d214349ced23197ae18fa3f7c4a3db5","tinyserve/tinyserve/config.py":"51986acafb4fa9f7184560fecd737bd44ea3ed56","tinyserve/tinyserve/cudagraph.py":"9888be67d36129ad22c1d661a40f505d3bfccf8d","tinyserve/tinyserve/disagg/__init__.py":"a8e459d9b231fd24dbca8773c3c9418271aa78db","tinyserve/tinyserve/disagg/decode_worker.py":"6aedce79a07b41604ec6d6dbd0992f6d1e8cd6c7","tinyserve/tinyserve/disagg/prefill_worker.py":"885d83e84d336c66dc40f74f6dc0e8ce91b23e17","tinyserve/tinyserve/disagg/proxy.py":"9cc9f3f199dcdf992baa65f4169f455d76ad1d5b","tinyserve/tinyserve/disagg/wire.py":"1ac551f0d218b43ce8f9fe2df3ac07200149eb6c","tinyserve/tinyserve/engine.py":"449801360848f26a289674bff6bb51be6f787a2f","tinyserve/tinyserve/kernels/__init__.py":"4bcde0d12ce51724b284d58ff7830478c4ba58d8","tinyserve/tinyserve/kernels/cuda/Makefile":"a05f53ec057d6d58d91b8726001baa302fe9a12f","tinyserve/tinyserve/kernels/cuda/matmul.cu":"4535c5295b183a9508f990d2dae445a1d1287682","tinyserve/tinyserve/kernels/cuda/vector_add.cu":"b8c364260d733f31977b72488b476659e756fe01","tinyserve/tinyserve/kernels/fusion.py":"9eb466f275f5648b66cb605515ae8fc67b81a398","tinyserve/tinyserve/kernels/reference.py":"0dc41253a6e5da534643ccf0b2963293ea50d66f","tinyserve/tinyserve/kernels/triton_kernels.py":"0974ba8914d5f91a2801d1359e0fc1a2f11750f2","tinyserve/tinyserve/kv_cache.py":"66a740f54eb3d06fa8bdb6cf19307224e8a6daa6","tinyserve/tinyserve/loader.py":"8db34f9430c48a8bac9de297db25f43b03268a91","tinyserve/tinyserve/lora.py":"b374102a198237ee08434a7cb195dbaa963125b1","tinyserve/tinyserve/metrics.py":"6528c5161c83bb47712670d221194a6338ab84b0","tinyserve/tinyserve/model.py":"57c52fa4e9ebee1e5fd956f843b6e31aedb262db","tinyserve/tinyserve/policies.py":"005330f2bc28e2e0d34e3e59a1ef7345045c4991","tinyserve/tinyserve/profiling.py":"dbe1fc33d39ae18700e2e4798e1d9f64bd61e901","tinyserve/tinyserve/router.py":"c625d4f697724ae8a497dca08b044c88ba624d38","tinyserve/tinyserve/sampling.py":"7cc129b3a02680e545c5c7a2401ab7db53a370e2","tinyserve/tinyserve/scheduler.py":"20bba813d8c5b037a33ad3ef092f2710d9c1c967","tinyserve/tinyserve/sequence.py":"f507325f10331cd56154745ebf140937596e0a55","tinyserve/tinyserve/server.py":"d8c1545eb73a27caf9eb081ece498b59586621f9","tinyserve/tinyserve/stages/s0_naive.py":"9b1937e02fc4812f23cf273793c2dd32e77772e2","tinyserve/tinyserve/stages/s1_kvcache.py":"62ed13e22c09c4963025c80b81f05c935b085dd6","tinyserve/tinyserve/stages/s2_static_batch.py":"94c28b7d0463830667080baa335baa1952c3ea37","tinyserve/tinyserve/tp.py":"0e21685979e7e2e43234fe78233f03778e1ce495"},"digest":"e7a8d6b310920b3d1063b4790abb4100e8506125638e7f9f675afbd9ec5020ba"}
+}
