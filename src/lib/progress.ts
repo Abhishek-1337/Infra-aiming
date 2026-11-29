@@ -3,14 +3,19 @@
 import { useSyncExternalStore } from "react";
 
 export type Progress = {
+  /** legacy: whole modules marked complete before lessons existed */
   modules: Record<string, boolean>;
+  /** lesson id ("module/slug") -> done */
+  lessons: Record<string, boolean>;
+  /** the track the learner is following, if any */
+  track?: string;
   labs: Record<string, boolean>;
   quizzes: Record<string, { score: number; total: number }>;
   notes: Record<string, string>;
 };
 
 const KEY = "aiinfra:progress:v1";
-const empty: Progress = { modules: {}, labs: {}, quizzes: {}, notes: {} };
+const empty: Progress = { modules: {}, lessons: {}, labs: {}, quizzes: {}, notes: {} };
 
 let cache: Progress | null = null;
 let cacheRaw: string | null = null;
@@ -60,9 +65,16 @@ export function useProgress() {
   const progress = useSyncExternalStore(subscribe, read, () => empty);
   return {
     progress,
-    setModule(slug: string, done: boolean) {
+    setLesson(id: string, done: boolean) {
       const p = read();
-      write({ ...p, modules: { ...p.modules, [slug]: done } });
+      const mod = id.split("/")[0];
+      // un-marking a lesson also clears a legacy whole-module mark
+      const modules = done ? p.modules : { ...p.modules, [mod]: false };
+      write({ ...p, modules, lessons: { ...p.lessons, [id]: done } });
+    },
+    setTrack(id: string | undefined) {
+      const p = read();
+      write({ ...p, track: id });
     },
     setLab(id: string, done: boolean) {
       const p = read();
@@ -80,4 +92,9 @@ export function useProgress() {
       write(empty);
     },
   };
+}
+
+/** A lesson counts as done if marked, or if its whole module was marked done in the old format. */
+export function isLessonDone(p: Progress, lessonId: string) {
+  return !!p.lessons[lessonId] || !!p.modules[lessonId.split("/")[0]];
 }

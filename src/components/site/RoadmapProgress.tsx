@@ -1,19 +1,24 @@
 "use client";
 
+import { lessons } from "@/lib/curriculum";
 import { modules } from "@/lib/modules";
-import { useProgress } from "@/lib/progress";
+import { isLessonDone, useProgress } from "@/lib/progress";
 
 export function RoadmapProgress() {
   const { progress, reset } = useProgress();
-  const done = modules.filter((m) => progress.modules[m.slug]).length;
+  const done = lessons.filter((l) => isLessonDone(progress, l.id)).length;
+  const modulesDone = modules.filter((m) => lessons.filter((l) => l.module === m.slug).every((l) => isLessonDone(progress, l.id))).length;
   const labs = Object.values(progress.labs).filter(Boolean).length;
   const quizzes = Object.values(progress.quizzes);
-  const pct = Math.round((done / modules.length) * 100);
+  const pct = Math.round((done / lessons.length) * 100);
   return (
     <div className="mt-8 rounded-lg border border-line bg-panel p-5">
       <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
         <span>
-          <b className="font-mono">{done}</b>/{modules.length} modules
+          <b className="font-mono">{done}</b>/{lessons.length} lessons
+        </span>
+        <span>
+          <b className="font-mono">{modulesDone}</b>/{modules.length} modules
         </span>
         <span>
           <b className="font-mono">{labs}</b> labs done
