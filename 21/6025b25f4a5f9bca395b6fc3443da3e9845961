@@ -1,0 +1,95 @@
+src/app/layout.tsx
+  s_59648e9df47b60::t_268a18812c4859 21-22
+src/app/page.tsx
+  s_59648e9df47b60::t_e2928ac5513bb3 3,44,46,53,56,59,62,66-67,76-108,127,158-160,210,218
+src/app/roadmap/page.tsx
+  s_59648e9df47b60::t_e2928ac5513bb3 4,23,25,34-36,86-88
+  s_59648e9df47b60::t_268a18812c4859 52
+src/app/tracks/[id]/page.tsx
+  s_59648e9df47b60::t_edd807f81b36e8 1-123
+src/app/tracks/page.tsx
+  s_59648e9df47b60::t_edd807f81b36e8 1-73
+src/components/site/TrackControls.tsx
+  s_59648e9df47b60::t_edd807f81b36e8 1-64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "autter_version": "3.10.1",
+  "base_commit_sha": "216025b25f4a5f9bca395b6fc3443da3e9845961",
+  "branch": "main",
+  "prompts": {
+    "s_59648e9df47b60": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9997652e-e38c-4ac4-9fcf-f79d1106aadb",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Abhishek-1337 <abhishekrinku4@gmail.com>",
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 320,
+      "overriden_lines": 0
+    }
+  },
+  "sessions": {
+    "s_59648e9df47b60": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9997652e-e38c-4ac4-9fcf-f79d1106aadb",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Abhishek-1337 <abhishekrinku4@gmail.com>",
+      "stats": {
+        "total_additions": 0,
+        "total_deletions": 0,
+        "accepted_lines": 320,
+        "overriden_lines": 0,
+        "files": {
+          "src/app/layout.tsx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 2,
+            "overriden_lines": 0
+          },
+          "src/app/page.tsx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 48,
+            "overriden_lines": 0
+          },
+          "src/app/roadmap/page.tsx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 10,
+            "overriden_lines": 0
+          },
+          "src/app/tracks/[id]/page.tsx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 123,
+            "overriden_lines": 0
+          },
+          "src/app/tracks/page.tsx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 73,
+            "overriden_lines": 0
+          },
+          "src/components/site/TrackControls.tsx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 64,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/orientation/setup.mdx": {
+            "total_additions": 0,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          }
+        }
+      }
+    }
+  },
+  "integrity": {"v":1,"commit":"216025b25f4a5f9bca395b6fc3443da3e9845961","tree":"e032d39f39c2c75d1ded384151911aa4673b64c7","files":{"src/app/layout.tsx":"0c48de01438d33c4ef04b50c817706114001682b","src/app/page.tsx":"6cf1604c0c83562ea635d4b6ca77b39915ca3010","src/app/roadmap/page.tsx":"1236d6d5ce088995a62a67f2608591af4fd9a90a","src/app/tracks/[id]/page.tsx":"9886072abdc6af4fcd6f140114af1cbbd5680eaf","src/app/tracks/page.tsx":"d3e4a4cceb7d5e2a6bae57761602edc7e8d700cc","src/components/site/TrackControls.tsx":"2f21dfec940800383aee759a9b4137499287179c"},"digest":"fd45bd5c653f1307d44b135ae769ee7c3e0447a13d47cc0c008b9d29938fcde4"}
+}
