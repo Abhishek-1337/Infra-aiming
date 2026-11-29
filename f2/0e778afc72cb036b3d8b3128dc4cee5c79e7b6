@@ -1,0 +1,905 @@
+src/components/site/ContinueLearning.tsx
+  s_59648e9df47b60::t_268a18812c4859 4-5,7,10-14,20-21,26,29,34,38-39
+src/components/site/ModuleStatus.tsx
+  s_59648e9df47b60::t_4d02d5fe99ee59 3-28,32-40,42-45,49-51,53-68
+src/components/site/ProgressPill.tsx
+  s_59648e9df47b60::t_268a18812c4859 4-5,9,11-12
+src/components/site/RoadmapProgress.tsx
+  s_59648e9df47b60::t_268a18812c4859 3,5,9-10,13,18-21
+src/lib/curriculum.ts
+  s_59648e9df47b60::t_9c3a08751aa85d 3-122,124-229
+  s_59648e9df47b60::t_64fb3ccb823c81 123
+src/lib/lessons.ts
+  s_59648e9df47b60::t_860d434752b0eb 1,3-1324
+src/lib/progress.ts
+  s_59648e9df47b60::t_a7b0308b774309 6,8-11,18,68,70-77,96-99
+tsconfig.json
+  s_59648e9df47b60::t_64fb3ccb823c81 9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "autter_version": "3.10.1",
+  "base_commit_sha": "f20e778afc72cb036b3d8b3128dc4cee5c79e7b6",
+  "branch": "main",
+  "prompts": {
+    "s_59648e9df47b60": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9997652e-e38c-4ac4-9fcf-f79d1106aadb",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Abhishek-1337 <abhishekrinku4@gmail.com>",
+      "messages_url": "cas:27707476c084ffe6b82eed4c718a95712ad56eaa97797979375972ce4ae83146",
+      "total_additions": 11543,
+      "total_deletions": 207,
+      "accepted_lines": 1657,
+      "overriden_lines": 3
+    }
+  },
+  "sessions": {
+    "s_59648e9df47b60": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9997652e-e38c-4ac4-9fcf-f79d1106aadb",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Abhishek-1337 <abhishekrinku4@gmail.com>",
+      "messages_url": "cas:27707476c084ffe6b82eed4c718a95712ad56eaa97797979375972ce4ae83146",
+      "stats": {
+        "total_additions": 11543,
+        "total_deletions": 207,
+        "accepted_lines": 1657,
+        "overriden_lines": 3,
+        "files": {
+          "scripts/check-mdx.mjs": {
+            "total_additions": 5,
+            "total_deletions": 3,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/layout.tsx": {
+            "total_additions": 2,
+            "total_deletions": 1,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/learn/[slug]/[lesson]/page.tsx": {
+            "total_additions": 85,
+            "total_deletions": 2,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/learn/[slug]/page.tsx": {
+            "total_additions": 139,
+            "total_deletions": 126,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/learn/page.tsx": {
+            "total_additions": 30,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/page.tsx": {
+            "total_additions": 48,
+            "total_deletions": 10,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/roadmap/page.tsx": {
+            "total_additions": 10,
+            "total_deletions": 6,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/tracks/[id]/page.tsx": {
+            "total_additions": 123,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/app/tracks/page.tsx": {
+            "total_additions": 73,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/components/mdx/blocks.tsx": {
+            "total_additions": 1,
+            "total_deletions": 1,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/components/site/ContinueLearning.tsx": {
+            "total_additions": 15,
+            "total_deletions": 17,
+            "accepted_lines": 15,
+            "overriden_lines": 0
+          },
+          "src/components/site/LessonCatalog.tsx": {
+            "total_additions": 122,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/components/site/LessonNav.tsx": {
+            "total_additions": 247,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/components/site/ModuleStatus.tsx": {
+            "total_additions": 58,
+            "total_deletions": 18,
+            "accepted_lines": 58,
+            "overriden_lines": 0
+          },
+          "src/components/site/ProgressPill.tsx": {
+            "total_additions": 5,
+            "total_deletions": 5,
+            "accepted_lines": 5,
+            "overriden_lines": 0
+          },
+          "src/components/site/RoadmapProgress.tsx": {
+            "total_additions": 9,
+            "total_deletions": 4,
+            "accepted_lines": 9,
+            "overriden_lines": 0
+          },
+          "src/components/site/TrackControls.tsx": {
+            "total_additions": 72,
+            "total_deletions": 8,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/batching.mdx": {
+            "total_additions": 112,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/break-it.mdx": {
+            "total_additions": 42,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/forward-pass.mdx": {
+            "total_additions": 42,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/lab-engine.mdx": {
+            "total_additions": 65,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/lab-stages.mdx": {
+            "total_additions": 51,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/naive-loop-and-kv.mdx": {
+            "total_additions": 71,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-core/serve-it.mdx": {
+            "total_additions": 23,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/block-manager.mdx": {
+            "total_additions": 72,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/lab-experiments.mdx": {
+            "total_additions": 48,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/lab-paged.mdx": {
+            "total_additions": 48,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/paged-kv.mdx": {
+            "total_additions": 43,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/preemption-chunking-prefix.mdx": {
+            "total_additions": 66,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/race-vllm.mdx": {
+            "total_additions": 68,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/build-engine-memory/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/brief.mdx": {
+            "total_additions": 92,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/m1-baseline.mdx": {
+            "total_additions": 48,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/m2-kubernetes.mdx": {
+            "total_additions": 38,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/m3-gateway.mdx": {
+            "total_additions": 21,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/m4-observability.mdx": {
+            "total_additions": 34,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/m5-load-autoscale.mdx": {
+            "total_additions": 34,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/m6-report.mdx": {
+            "total_additions": 21,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/review.mdx": {
+            "total_additions": 43,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/capstone/templates-rubric.mdx": {
+            "total_additions": 91,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/cost-capacity/capacity-planning.mdx": {
+            "total_additions": 129,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/cost-capacity/lab-unit-cost.mdx": {
+            "total_additions": 111,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/cost-capacity/review.mdx": {
+            "total_additions": 56,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/cost-capacity/self-host-vs-api.mdx": {
+            "total_additions": 37,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/cost-capacity/unit-economics.mdx": {
+            "total_additions": 63,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/distributed-inference-networking/disaggregation.mdx": {
+            "total_additions": 150,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/distributed-inference-networking/expert-parallel-netem.mdx": {
+            "total_additions": 88,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/distributed-inference-networking/measure-fabric.mdx": {
+            "total_additions": 64,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/distributed-inference-networking/nccl-multi-node.mdx": {
+            "total_additions": 81,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/distributed-inference-networking/network-stack.mdx": {
+            "total_additions": 47,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/distributed-inference-networking/review.mdx": {
+            "total_additions": 61,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/finetuning-training-infra/compute-6nd.mdx": {
+            "total_additions": 43,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/finetuning-training-infra/lab-qlora.mdx": {
+            "total_additions": 128,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/finetuning-training-infra/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/finetuning-training-infra/serving-finetuned.mdx": {
+            "total_additions": 34,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/finetuning-training-infra/training-at-scale.mdx": {
+            "total_additions": 86,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/finetuning-training-infra/training-memory-lora.mdx": {
+            "total_additions": 53,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/first-self-hosted-llm/local-ollama-llamacpp.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/first-self-hosted-llm/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/first-self-hosted-llm/serving-tools-and-model-files.mdx": {
+            "total_additions": 69,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/first-self-hosted-llm/vllm-on-cloud-gpu.mdx": {
+            "total_additions": 137,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/first-self-hosted-llm/will-it-fit.mdx": {
+            "total_additions": 36,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gateways-rag-infra/gateways.mdx": {
+            "total_additions": 103,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gateways-rag-infra/lab-litellm.mdx": {
+            "total_additions": 82,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gateways-rag-infra/lab-rag-stack.mdx": {
+            "total_additions": 118,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gateways-rag-infra/rag-infra.mdx": {
+            "total_additions": 78,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gateways-rag-infra/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-fundamentals/gpu-anatomy.mdx": {
+            "total_additions": 50,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-fundamentals/measure-your-gpu.mdx": {
+            "total_additions": 129,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-fundamentals/number-formats.mdx": {
+            "total_additions": 44,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-fundamentals/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-fundamentals/roofline.mdx": {
+            "total_additions": 39,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-programming-profiling/cuda-graphs.mdx": {
+            "total_additions": 111,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-programming-profiling/execution-model.mdx": {
+            "total_additions": 56,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-programming-profiling/first-kernels.mdx": {
+            "total_additions": 153,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-programming-profiling/fusion-and-triton.mdx": {
+            "total_additions": 133,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-programming-profiling/profiling.mdx": {
+            "total_additions": 117,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-programming-profiling/review.mdx": {
+            "total_additions": 59,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-sharing-virtualization/gpu-path-to-process.mdx": {
+            "total_additions": 68,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-sharing-virtualization/lab-mig-passthrough.mdx": {
+            "total_additions": 110,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-sharing-virtualization/lab-noisy-neighbour.mdx": {
+            "total_additions": 164,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-sharing-virtualization/review.mdx": {
+            "total_additions": 64,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/gpu-sharing-virtualization/sharing-modes.mdx": {
+            "total_additions": 96,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/how-llm-inference-works/decode-speed.mdx": {
+            "total_additions": 79,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/how-llm-inference-works/inference-metrics.mdx": {
+            "total_additions": 160,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/how-llm-inference-works/prefill-decode-kv-cache.mdx": {
+            "total_additions": 45,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/how-llm-inference-works/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/how-llm-inference-works/tokens-and-forward-pass.mdx": {
+            "total_additions": 37,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/kubernetes-gpus/autoscaling.mdx": {
+            "total_additions": 87,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/kubernetes-gpus/deploying-llm-server.mdx": {
+            "total_additions": 78,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/kubernetes-gpus/gpus-in-pods.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/kubernetes-gpus/lab-cpu-kind.mdx": {
+            "total_additions": 87,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/kubernetes-gpus/lab-gpu-autoscale.mdx": {
+            "total_additions": 121,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/kubernetes-gpus/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/linux-containers-drivers/containers-envs-weights.mdx": {
+            "total_additions": 204,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/linux-containers-drivers/debugging-cuda.mdx": {
+            "total_additions": 37,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/linux-containers-drivers/gpu-software-stack.mdx": {
+            "total_additions": 68,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/linux-containers-drivers/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/multi-gpu/interconnects-nccl.mdx": {
+            "total_additions": 39,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/multi-gpu/lab-topology-tp.mdx": {
+            "total_additions": 153,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/multi-gpu/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/multi-gpu/serving-70b.mdx": {
+            "total_additions": 54,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/multi-gpu/tp-tinyserve.mdx": {
+            "total_additions": 124,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/multi-gpu/ways-to-split.mdx": {
+            "total_additions": 37,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/observability/engine-metrics.mdx": {
+            "total_additions": 74,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/observability/gpu-cost-traces.mdx": {
+            "total_additions": 32,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/observability/lab-metrics-stack.mdx": {
+            "total_additions": 111,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/observability/llm-slos.mdx": {
+            "total_additions": 22,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/observability/load-testing.mdx": {
+            "total_additions": 147,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/observability/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/orientation/review.mdx": {
+            "total_additions": 57,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/orientation/setup.mdx": {
+            "total_additions": 108,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/orientation/the-stack.mdx": {
+            "total_additions": 39,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/quantization/formats-and-quality.mdx": {
+            "total_additions": 63,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/quantization/gguf-ladder.mdx": {
+            "total_additions": 63,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/quantization/how-quantization-works.mdx": {
+            "total_additions": 42,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/quantization/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/quantization/vllm-fp8-awq.mdx": {
+            "total_additions": 101,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/scheduling-load-balancing/backpressure.mdx": {
+            "total_additions": 83,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/scheduling-load-balancing/build-router.mdx": {
+            "total_additions": 113,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/scheduling-load-balancing/in-engine-scheduling.mdx": {
+            "total_additions": 109,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/scheduling-load-balancing/lab-fairness-priority.mdx": {
+            "total_additions": 106,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/scheduling-load-balancing/load-balancing.mdx": {
+            "total_additions": 109,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/scheduling-load-balancing/review.mdx": {
+            "total_additions": 59,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/security-reliability/failure-modes.mdx": {
+            "total_additions": 76,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/security-reliability/lab-chaos.mdx": {
+            "total_additions": 67,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/security-reliability/production-checklist.mdx": {
+            "total_additions": 55,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/security-reliability/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/security-reliability/supply-chain-isolation.mdx": {
+            "total_additions": 101,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/security-reliability/threat-model.mdx": {
+            "total_additions": 54,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/serving-performance/batching-and-paging.mdx": {
+            "total_additions": 42,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/serving-performance/caching-and-speculation.mdx": {
+            "total_additions": 76,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/serving-performance/engines-and-benchmarking.mdx": {
+            "total_additions": 106,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/serving-performance/review.mdx": {
+            "total_additions": 58,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/serving-performance/serving-metrics.mdx": {
+            "total_additions": 66,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/content/lessons/serving-performance/tuning-knobs.mdx": {
+            "total_additions": 89,
+            "total_deletions": 0,
+            "accepted_lines": 0,
+            "overriden_lines": 0
+          },
+          "src/lib/curriculum.ts": {
+            "total_additions": 230,
+            "total_deletions": 1,
+            "accepted_lines": 227,
+            "overriden_lines": 2
+          },
+          "src/lib/lessons.ts": {
+            "total_additions": 1324,
+            "total_deletions": 0,
+            "accepted_lines": 1323,
+            "overriden_lines": 1
+          },
+          "src/lib/progress.ts": {
+            "total_additions": 22,
+            "total_deletions": 5,
+            "accepted_lines": 19,
+            "overriden_lines": 0
+          },
+          "tsconfig.json": {
+            "total_additions": 1,
+            "total_deletions": 0,
+            "accepted_lines": 1,
+            "overriden_lines": 0
+          }
+        }
+      }
+    }
+  },
+  "integrity": {"v":1,"commit":"f20e778afc72cb036b3d8b3128dc4cee5c79e7b6","tree":"98da01c34e549926ecce91e144ddc2d2fd8cc1cc","files":{"src/components/site/ContinueLearning.tsx":"44f919fc6a30dc6d70854125f430f0cecf3c06ed","src/components/site/ModuleStatus.tsx":"f5859a765e0e0bbfab91cacf767cb02574e12c3c","src/components/site/ProgressPill.tsx":"7126010744595d41553737fa4672e82ed79ec554","src/components/site/RoadmapProgress.tsx":"e61f34a3e933807b3c26576f2996c0ba68e8d0f3","src/lib/curriculum.ts":"9082fd4c80bd3f7eb24a4d57957b40701855b663","src/lib/lessons.ts":"e160d8d6feb464aa2bf564cd5d1ee18568dbb462","src/lib/progress.ts":"dda0e1a019e3356bb2c3ffdd1c2ecac268af8589","tsconfig.json":"f88b45b66a84da4aeb2baf74e946e6d993394e9a"},"digest":"de8eed00f95f75149fa6cb761b429e1e4ecba244609f710547b22f3b5bac2f13"}
+}
