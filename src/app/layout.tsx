@@ -18,8 +18,9 @@ export const metadata: Metadata = {
 const themeScript = `try{var t=localStorage.getItem("aiinfra:theme");if(t==="dark"||(!t&&matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark")}catch(e){}`;
 
 const nav = [
+  { href: "/tracks", label: "Tracks" },
+  { href: "/learn", label: "Lessons" },
   { href: "/roadmap", label: "Roadmap" },
-  { href: "/learn/orientation", label: "Lessons" },
   { href: "/project", label: "Project" },
   { href: "/playground", label: "Playground" },
   { href: "/resources", label: "Resources" },

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { modules, phases } from "@/lib/modules";
+import { formatMinutes, lessonsOf, totalMinutes } from "@/lib/curriculum";
 import { ModuleDot } from "@/components/site/ModuleStatus";
 import { RoadmapProgress } from "@/components/site/RoadmapProgress";
 
@@ -19,9 +20,9 @@ const milestones: Record<string, string> = {
 };
 
 const schedules = [
-  { name: "Sprint", pace: "~15 h/week", weeks: "6–7 weeks", note: "Full-time-ish. One module every 2 days." },
+  { name: "Sprint", pace: "~15 h/week", weeks: "6–7 weeks", note: "Full-time-ish. About 3 lessons a day." },
   { name: "Steady", pace: "~7 h/week", weeks: "4 months", note: "Evenings + one weekend block for labs." },
-  { name: "Slow burn", pace: "~3 h/week", weeks: "8–9 months", note: "One module every 1–2 weeks. Still gets you there." },
+  { name: "Slow burn", pace: "~3 h/week", weeks: "8–9 months", note: "One or two lessons a week. Still gets you there." },
 ];
 
 export default function RoadmapPage() {
@@ -30,8 +31,9 @@ export default function RoadmapPage() {
       <div className="font-mono text-xs uppercase tracking-widest text-muted">Roadmap</div>
       <h1 className="mt-2 text-4xl font-bold tracking-tight">From GPU basics to your own LLM platform</h1>
       <p className="mt-3 max-w-3xl text-lg text-muted">
-        Not a perfect curriculum, a useful one. The order is the one we&apos;d recommend, but skip anything you already
-        know. Each phase ends with a milestone you can show someone.
+        Not a perfect curriculum, a useful one. This is the full order we&apos;d recommend; if you have a narrower goal,{" "}
+        <Link href="/tracks" className="text-accent hover:underline">a track</Link> picks just the lessons you need. Each
+        phase ends with a milestone you can show someone.
       </p>
 
       <RoadmapProgress />
@@ -47,7 +49,7 @@ export default function RoadmapPage() {
           Every GPU lab has a blue <b>No GPU?</b> box with a free alternative: Colab or Kaggle (free T4s, even 2× T4 for
           multi-GPU), your laptop&apos;s CPU or Apple Silicon (Ollama, llama.cpp, MLX), fake GPUs on Kubernetes, and a
           vLLM simulator for load tests and dashboards.{" "}
-          <Link href="/learn/orientation#no-gpu-guide" className="font-medium text-info underline-offset-2 hover:underline">
+          <Link href="/learn/orientation/setup#no-gpu-guide" className="font-medium text-info underline-offset-2 hover:underline">
             Read the no-GPU guide →
           </Link>
         </p>
@@ -81,7 +83,9 @@ export default function RoadmapPage() {
                       <ModuleDot slug={m.slug} />
                       <span className="font-mono text-sm text-muted">{String(m.num).padStart(2, "0")}</span>
                       <span className="text-lg font-semibold group-hover:text-accent">{m.title}</span>
-                      <span className="ml-auto font-mono text-xs text-muted">{m.duration}</span>
+                      <span className="ml-auto font-mono text-xs text-muted">
+                        {lessonsOf(m.slug).length} lessons · ~{formatMinutes(totalMinutes(lessonsOf(m.slug)))}
+                      </span>
                     </div>
                     <p className="mt-2 text-sm text-muted">{m.summary}</p>
                     <div className="mt-3 flex flex-wrap gap-1.5">

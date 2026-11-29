@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { modules, phases } from "@/lib/modules";
+import { formatMinutes, lessons, lessonsOf, totalMinutes, trackLessons, tracks } from "@/lib/curriculum";
 import { ModuleDot } from "@/components/site/ModuleStatus";
 import { ContinueLearning } from "@/components/site/ContinueLearning";
 
@@ -40,34 +41,69 @@ export default function Home() {
               have.
             </p>
             <div className="mt-4 flex flex-wrap gap-x-6 gap-y-1 font-mono text-xs text-muted">
+              <span>{lessons.length} lessons</span>
               <span>{modules.length} modules</span>
+              <span>{tracks.length - 1} goal tracks</span>
               <span>{phases.length} phases</span>
               <span>{sims.length} simulators</span>
               <span>1 capstone project</span>
             </div>
             <div className="mt-7 flex flex-wrap gap-3">
               <Link
-                href="/learn/orientation"
+                href="/tracks"
                 className="rounded-md bg-fg px-5 py-2.5 font-semibold text-bg hover:opacity-90"
               >
-                Start at module 00 →
+                Pick a track →
               </Link>
               <Link
-                href="/roadmap"
+                href="/learn/orientation/the-stack"
                 className="rounded-md border border-line bg-panel px-5 py-2.5 font-semibold hover:bg-panel-2"
               >
-                See the roadmap
+                Start at lesson 00.1
               </Link>
             </div>
             <p className="mt-4 text-sm text-muted">
-              Zero setup for lesson one — it runs entirely in your browser. Go at your own pace; twenty minutes a
-              day still gets you there.
+              Every lesson fits in one sitting and lists what it builds on, so you can start wherever your goal is.
+              Only here to deploy and monitor AI apps? You never have to touch GPUs or kernels.
             </p>
           </div>
           <div className="mt-10 max-w-3xl">
             <ContinueLearning />
           </div>
         </div>
+      </section>
+
+      <section className="mx-auto max-w-7xl px-4 pt-12">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-2xl font-bold tracking-tight">Start where you are</h2>
+            <p className="mt-1 text-sm text-muted">Pick a goal. Each track takes only the lessons that goal needs.</p>
+          </div>
+          <Link href="/tracks" className="shrink-0 text-sm text-accent hover:underline">
+            All tracks →
+          </Link>
+        </div>
+        <ul className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {tracks
+            .filter((t) => t.id !== "full")
+            .map((t) => {
+              const ls = trackLessons(t);
+              return (
+                <li key={t.id}>
+                  <Link
+                    href={`/tracks/${t.id}`}
+                    className="group flex h-full flex-col rounded-lg border border-line bg-panel p-4 hover:border-accent"
+                  >
+                    <span className="font-semibold leading-snug group-hover:text-accent">{t.title}</span>
+                    <span className="mt-1 text-sm text-muted">{t.forWho}</span>
+                    <span className="mt-auto pt-3 font-mono text-xs text-muted">
+                      {ls.length} lessons · ~{formatMinutes(totalMinutes(ls))}
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
+        </ul>
       </section>
 
       <section className="mx-auto max-w-7xl px-4 py-12">
@@ -88,7 +124,7 @@ export default function Home() {
           <div>
             <h2 className="text-2xl font-bold tracking-tight">The syllabus</h2>
             <p className="mt-1 text-sm text-muted">
-              Your pace, your order — start at the top, skip what you know, and come back anytime.
+              21 modules, each split into short lessons. Start at the top, or jump straight to the module you need.
             </p>
           </div>
           <Link href="/roadmap" className="shrink-0 text-sm text-accent hover:underline">
@@ -119,7 +155,9 @@ export default function Home() {
                         <span className="min-w-0 flex-1 truncate font-medium group-hover:text-accent">
                           {m.title}
                         </span>
-                        <span className="hidden shrink-0 font-mono text-xs text-muted sm:inline">{m.duration}</span>
+                        <span className="hidden shrink-0 font-mono text-xs text-muted sm:inline">
+                          {lessonsOf(m.slug).length} lessons · {formatMinutes(totalMinutes(lessonsOf(m.slug)))}
+                        </span>
                         <span aria-hidden className="shrink-0 text-muted transition-transform group-hover:translate-x-0.5">
                           →
                         </span>
@@ -169,7 +207,7 @@ export default function Home() {
             <p className="mt-3 leading-relaxed text-muted">
               <b className="text-fg">No GPU? No problem.</b> Every GPU lab has a free alternative: Colab or Kaggle
               GPUs, your laptop&apos;s CPU or Apple Silicon, or simulated GPUs.{" "}
-              <Link href="/learn/orientation#no-gpu-guide" className="text-accent underline-offset-2 hover:underline">
+              <Link href="/learn/orientation/setup#no-gpu-guide" className="text-accent underline-offset-2 hover:underline">
                 See the no-GPU guide →
               </Link>
             </p>
@@ -177,7 +215,7 @@ export default function Home() {
           <div>
             <h2 className="text-2xl font-bold tracking-tight">What it isn&apos;t</h2>
             <p className="mt-3 leading-relaxed text-muted">
-              Not a deep course on any single tool, and not the final word. Each module ends with <b>Go deeper</b> links
+              Not a deep course on any single tool, and not the final word. Each module ends with a review lesson of <b>Go deeper</b> links
               to the docs, papers and books where the real depth lives. Think of this as the map, plus enough hands-on
               time that the map makes sense.
             </p>
