@@ -1,0 +1,113 @@
+## The router you'll build
+
+`tinyserve/router.py` is about 300 lines: FastAPI on the front, `httpx` on the back, OpenAI-compatible on both sides.
+
+```text
+client ──POST /v1/chat/completions──▶ router ──▶ pick(backend) ──▶ replica 1..N
+                                        │  inflight += 1
+                                        │  stream SSE bytes straight through (aiter_raw)
+                                        │  inflight -= 1 when the stream ends
+                                        ├─ connect error → mark unhealthy, try another replica
+                                        ├─ 429 → try a sibling, else pass 429 + Retry-After on
+                                        └─ GET /stats → per-backend requests, inflight, errors, overflow
+```
+
+Design points worth copying:
+
+- **Count in-flight requests until the stream ends**, not until the response headers arrive. A streaming response holds its replica busy for seconds.
+- **Retry only before the first byte.** Once tokens have gone to the client, a retry would duplicate output. Fail instead.
+- **Health checks** (`GET /health` every 2 s) take dead replicas out and bring them back automatically.
+- **Pass headers that matter** (`Authorization`, `X-Tenant`, `X-Priority`) so the per-engine policies above still work behind the router.
+
+<Lab id="scheduling-load-balancing-router" title="Three replicas: round robin vs least outstanding vs prefix affinity" level="advanced" time="60–90 min" env="laptop CPU, 16 GB RAM (3 small replicas)">
+
+<Step n={1} title="Start three replicas with prefix caching and scarce KV memory">
+
+```bash
+for p in 8001 8002 8003; do
+  OMP_NUM_THREADS=3 python -m tinyserve.server --port $p --max-num-seqs 8 \
+    --num-kv-blocks 400 --enable-prefix-caching &
+done
+```
+
+`--num-kv-blocks 400` (6,400 tokens) is deliberate. Each replica can keep about 4 of the workload's prefixes cached, not all 12. That's the realistic case: a production KV cache is always full. `OMP_NUM_THREADS=3` stops three PyTorch processes from fighting over every core.
+
+</Step>
+
+<Step n={2} title="A workload with many shared prefixes">
+
+`bench --shared-prefix-len` uses one prefix for every request, which tests caching but not routing. Write `multiprefix.py`, about 40 lines, reusing `tinyserve.bench.one_request`. It builds 12 "customers", each with its own ~1,000-word system prompt, and sends 108 requests, each a random customer's prefix plus 24 unique words, at concurrency 9:
+
+```python
+prefixes = [f"[customer {k}] " + " ".join(random.Random(k).choice(WORDS) for _ in range(1000))
+            for k in range(12)]
+prompts = [rng.choice(prefixes) + " | " + " ".join(rng.choice(WORDS) for _ in range(24))
+           for _ in range(108)]
+```
+
+</Step>
+
+<Step n={3} title="Route, measure, repeat">
+
+For each policy, restart the replicas (so every run starts with cold caches), start the router, run the workload, and read `/stats`:
+
+```bash
+python -m tinyserve.router --backends http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003 \
+  --policy round_robin --port 9000          # then least_outstanding, then prefix_affinity --load-factor 2
+python multiprefix.py --base-url http://127.0.0.1:9000/v1
+curl -s localhost:9000/stats | python -m json.tool
+```
+
+Run each policy at least twice. Your laptop is noisy.
+
+</Step>
+
+<Step n={4} title="Break it on purpose">
+
+- Kill one replica in the middle of a run. What does `/stats` show? Did any client see an error?
+- Rerun with `--num-kv-blocks auto` (1 GB, enough for every prefix on every replica). Does prefix affinity still win?
+- Send only **one** prefix. Watch `affinity_overflow` in `/stats`: bounded load spills the hot prefix onto other replicas.
+
+</Step>
+
+<Hint>
+
+If all three policies look identical, check the KV budget first. With plenty of memory, every replica eventually caches every prefix, and routing stops mattering for the cache (it still matters for load). Prefix-aware routing pays off when **cache capacity is the scarce resource**.
+
+</Hint>
+
+<Solution>
+
+Measured on an M4 CPU (3 replicas × 3 threads, SmolLM2-135M, 12 prefixes of ~1,000 words, 108 requests, concurrency 9; three rounds, other processes running, so look at the pattern, not the decimals):
+
+| Policy | Req/s (3 runs) | TTFT p50 (3 runs) | TTFT p95 (3 runs) |
+|---|---|---|---|
+| `round_robin` | 3.78 · 3.16 · 3.99 | 682 · 750 · 631 ms | 1,513 · 1,664 · 1,188 ms |
+| `least_outstanding` | 3.97 · 2.95 · 4.04 | 728 · 809 · 588 ms | 1,464 · 1,691 · 1,369 ms |
+| `prefix_affinity` (`--load-factor 2`) | **4.70 · 4.59 · 4.58** | **369 · 279 · 438 ms** | 1,046 · 1,481 · 1,105 ms |
+
+Round robin and least outstanding both spread every customer across every replica. With room for only ~4 prefixes per replica, each replica keeps evicting and recomputing 1,000-word prefixes, about 0.4–0.7 s of CPU prefill each. Prefix affinity keeps each customer on "its" replica, so most requests hit the cache. About 30% of the requests (30–32 of 108) still overflowed to another replica because the hash spread 12 prefixes unevenly; a larger `--load-factor` trades balance for hit rate.
+
+With `--num-kv-blocks auto` (plenty of memory) the three policies come out within noise of each other: we measured 11–15 req/s for all three with 6 prefixes of ~400 words. If routing doesn't seem to matter, check whether your cache is actually under pressure.
+
+</Solution>
+
+</Lab>
+
+<Project stage="10" title="Checkpoint: policies, backpressure and a router">
+
+Tag `stage-10-scheduling`. tinyserve now has:
+
+- `policies.py`: `priority` (with aging), `priority-noaging`, `fair` (per-tenant), selected with `--scheduler`
+- admission control: `--max-num-waiting N` → HTTP 429 + `Retry-After`
+- `router.py`: `round_robin`, `random`, `least_outstanding`, `power_of_two`, `prefix_affinity` (consistent hashing with bounded loads), health checks, retry on connect errors and 429, `/stats`
+
+Add to `RESULTS.md`: the fairness table, the starvation table, the admission-control comparison and the router comparison, each with one sentence explaining *why*.
+
+Stretch goals:
+
+1. **Queue timeouts**: finish requests that have waited longer than `--max-queue-time` with reason `"timeout"`. Hint: the engine must emit a final `RequestOutput` for them, or their HTTP stream hangs forever.
+2. **Metric-aware routing**: once you add `/metrics` in module 15, make the router poll each replica's `num_requests_waiting` and `kv_cache_usage_perc`, and route on those instead of its own in-flight counts.
+3. **Preempt for fairness**: when a new tenant arrives and every seat belongs to one heavy tenant, preempt one of its requests.
+
+</Project>

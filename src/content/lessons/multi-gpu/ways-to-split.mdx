@@ -1,0 +1,37 @@
+## When one GPU isn't enough
+
+There are exactly two reasons to use more than one GPU for a model:
+
+1. **It doesn't fit.** Llama 3.1 70B in BF16 is ~141 GB of weights. The biggest single GPUs have 141–192 GB, and you still need room for KV cache. 405B in BF16 is ~810 GB: no single GPU comes close.
+2. **It isn't fast enough.** Each decode step reads all the weights. Split them across 4 GPUs and each GPU reads a quarter, so (ideally) each step is ~4× faster.
+
+And one reason **not** to: if the model fits on one GPU and you just need more throughput, run **more replicas** (one model copy per GPU) behind a load balancer. That's data parallelism, it needs zero communication between GPUs, and it scales almost perfectly.
+
+<KeyIdea>
+Rule of thumb: replicate first, split only when you must. Every split adds communication, and communication is the tax you pay on every single token.
+</KeyIdea>
+
+## The four ways to split
+
+| Strategy | What's split | Communication | Good for |
+|---|---|---|---|
+| **Data parallel (DP)** / replicas | Nothing, each GPU has a full copy | None for inference | More throughput when the model fits |
+| **Tensor parallel (TP)** | Every weight matrix, sliced across GPUs | 2 all-reduces **per layer per step** | Fit + lower latency, inside one node with NVLink |
+| **Pipeline parallel (PP)** | Layers: GPU 0 gets layers 0–19, GPU 1 gets 20–39… | One activation hand-off per stage | Fit across nodes over slower links |
+| **Expert parallel (EP)** | MoE experts placed on different GPUs | All-to-all token routing per MoE layer | Large mixture-of-experts models (DeepSeek, Qwen MoE, Mixtral) |
+
+### Tensor parallelism in one picture
+
+A transformer layer is mostly two big matrix multiplies (attention projections and MLP). Megatron-LM's trick: split the first matrix by **columns** and the second by **rows**. Each GPU computes its slice independently, and only at the end of the attention block and the MLP block do the GPUs sum their partial results with an **all-reduce**.
+
+That means for a 80-layer model, every decode step does ~160 all-reduces. The messages are small (batch × hidden × 2 bytes, e.g. 16 × 8192 × 2 = 256 KB) so for decode, **latency** of the interconnect matters as much as bandwidth.
+
+You'll implement exactly this split in tinyserve later in this module (`tinyserve/tp.py`, about 100 lines that matter), and count the all-reduces yourself.
+
+### Pipeline parallelism in one picture
+
+Each GPU owns a contiguous block of layers and passes activations to the next. Communication is tiny and infrequent, so it works over PCIe or even between machines. But a single token still has to pass through every stage **in order**, so PP doesn't make one request faster. It gives you **capacity** (more memory) and, with enough concurrent requests in flight, throughput.
+
+### Expert parallelism
+
+In a mixture-of-experts (MoE) model, each token only activates a few experts (e.g. 8 of 256 in DeepSeek-V3). With EP, experts live on different GPUs and tokens are routed to them with an all-to-all exchange. It's how giant MoE models get served efficiently, and it's the most network-hungry of the four. vLLM and SGLang both support it (`--enable-expert-parallel` in vLLM).

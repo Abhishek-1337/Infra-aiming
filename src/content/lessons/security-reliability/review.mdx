@@ -1,0 +1,58 @@
+<Curiosity>
+
+- Prefix caching shares KV cache blocks between requests with the same prefix. Could an attacker learn whether *someone else* recently sent a particular document by timing their own TTFT? What would you do about it in a multi-tenant system?
+- Download a model repo that contains a `.bin` pickle file and inspect it with `python -m pickletools` (don't load it with `torch.load`!). What opcodes would be dangerous?
+- What does `nvidia-smi -q -d ECC,PERFORMANCE` show on your GPU right now? Find the "clocks event reasons" (throttle reasons) section and find out what each one means.
+- How long does your server take from `docker run` to the first successful request? Break it into image pull, weight download, weight load and warmup/compile. Which is biggest, and which can you cache?
+
+</Curiosity>
+
+<Notebook id="security-reliability-notes" prompt="Holes I found in my own deployment, how I fixed them, and my top 3 failure modes with their runbook lines:" />
+
+<Quiz
+  id="security-reliability"
+  questions={[
+    {
+      q: "Why prefer safetensors over .bin/.pt checkpoint files?",
+      options: ["They are smaller", "Loading them cannot execute arbitrary code, unlike pickle-based files", "They are faster to train", "GPUs can only read safetensors"],
+      answer: 1,
+      explain: "PyTorch .bin/.pt files are pickles, and unpickling can run code. safetensors is a plain tensor format."
+    },
+    {
+      q: "What's the most reliable defense against prompt injection today?",
+      options: ["A better system prompt", "A keyword filter on inputs", "Limiting what the model can do (least-privilege tools, confirmation for risky actions, egress control)", "Using a bigger model"],
+      answer: 2,
+      explain: "No filter reliably detects injection. Limit the blast radius so a hijacked model can't do much damage."
+    },
+    {
+      q: "A short slowdown causes clients to retry immediately, and the service stays overloaded long after the slowdown ends. This is…",
+      options: ["A memory leak", "A metastable failure / retry storm", "A KV cache bug", "Normal behavior"],
+      answer: 1,
+      explain: "Retries add load that keeps the system overloaded. Backoff with jitter, retry budgets and circuit breakers break the loop."
+    },
+    {
+      q: "Per-key rate limits on an LLM gateway should be measured in…",
+      options: ["Requests only", "Tokens (and requests), because one request can cost 1,000× another", "Bytes of HTTP body", "Number of users"],
+      answer: 1,
+      explain: "A 100k-token request is not comparable to a 50-token one. Token-based limits reflect real GPU cost."
+    },
+    {
+      q: "Why should a readiness probe only pass after the model is fully loaded?",
+      options: ["To save power", "So the load balancer doesn't send traffic to a pod that can't serve yet", "Kubernetes requires it", "To speed up weight loading"],
+      answer: 1,
+      explain: "A pod that's 'running' but still loading 15 GB of weights will fail or time out every request it receives."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "OWASP Top 10 for LLM Applications", url: "https://genai.owasp.org/llm-top-10/", type: "docs", note: "The standard list of LLM app risks with mitigations." },
+    { title: "Hugging Face: safetensors", url: "https://huggingface.co/docs/safetensors/index", type: "docs", note: "Why the format exists and how it avoids code execution." },
+    { title: "Simon Willison on prompt injection", url: "https://simonwillison.net/tags/prompt-injection/", type: "blog", note: "The clearest ongoing writing on why this is hard." },
+    { title: "Google SRE Book: Addressing Cascading Failures", url: "https://sre.google/sre-book/addressing-cascading-failures/", type: "book", note: "Retry storms, load shedding and graceful degradation." },
+    { title: "Metastable Failures in Distributed Systems (HotOS '21)", url: "https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf", type: "paper", note: "Why systems stay broken after the trigger goes away." },
+    { title: "NVIDIA DCGM documentation", url: "https://docs.nvidia.com/datacenter/dcgm/latest/index.html", type: "docs", note: "GPU health checks, diagnostics and metrics." },
+    { title: "Kubernetes: Network Policies", url: "https://kubernetes.io/docs/concepts/services-networking/network-policies/", type: "docs", note: "Default-deny networking for your inference pods." }
+  ]}
+/>

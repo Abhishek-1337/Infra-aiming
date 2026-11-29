@@ -1,0 +1,51 @@
+<Lab id="build-engine-core-stages" title="Stages 0–2: naive, KV cache, static batching" level="intermediate" time="90 min" env="laptop CPU (any OS), Apple Silicon, or a Colab T4">
+
+<Step n={1} title="Write config.py, loader.py and model.py">
+
+Parse `config.json` into a dataclass (layers, heads, KV heads, head dim, RoPE theta and scaling, tied embeddings, EOS ids). Build the modules with HF-compatible names and load the safetensors. Pick the dtype by device: float32 on CPU, float16 on MPS or a T4, bfloat16 on Ampere and newer.
+
+</Step>
+
+<Step n={2} title="Prove it matches Hugging Face">
+
+Compare logits for one prompt against `AutoModelForCausalLM` (allowed in tests only), then greedy outputs for 32 tokens. Aim for a max logit difference below `1e-4` in float32.
+
+</Step>
+
+<Step n={3} title="Stage 0 and stage 1">
+
+Write `stages/s0_naive.py` and `stages/s1_kvcache.py` and run both with `--max-tokens 256`. Time each token, and print the first, middle and last token times. Also print the KV cache size divided by the number of tokens.
+
+</Step>
+
+<Step n={4} title="Stage 2: static batching">
+
+Write `stages/s2_static_batch.py` with left padding. Run batch sizes 1, 2, 4, 8, 16 for 64 tokens each, and record total and per-sequence tok/s.
+
+</Step>
+
+<Hint>
+
+If batched outputs differ from batch-1 outputs, it's almost always one of these:
+
+1. **Positions.** Padded rows must start at position 0 at their first real token: `positions = valid.cumsum(-1) - 1`.
+2. **Mask.** Padding keys must be masked in every decode step too, so keep the `valid` mask and append `True` each step.
+3. **Fully masked rows.** A padding *query* row with nothing to attend to produces NaN in SDPA. Let padding rows attend to themselves.
+
+</Hint>
+
+<Solution>
+
+The reference versions are `tinyserve/stages/s0_naive.py`, `s1_kvcache.py` and `s2_static_batch.py`. Expected shape (M4 CPU numbers):
+
+| | Result |
+|---|---|
+| s0, 256 tokens | 13.2 s; per-token time grows ~20 → 89 ms |
+| s1, 256 tokens | 11.7 ms/token flat, about 3 s total; 45.0 KiB/token |
+| s2, batch 1 → 8 | 90 → 355 tok/s total; 90 → 44 tok/s per sequence |
+
+On a T4 the s2 numbers scale much further with batch size, because a GPU has far more compute to spare during memory-bound decode than a CPU does.
+
+</Solution>
+
+</Lab>

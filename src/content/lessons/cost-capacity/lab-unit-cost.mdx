@@ -1,0 +1,111 @@
+<Lab id="cost-capacity-unit-cost" title="Compute the real $/1M tokens of your deployment" level="intermediate" time="60–90 min" env="a GPU instance running vLLM (from module 04/06) + its hourly price">
+
+<NoGpu title="Same method, with your laptop's numbers or someone else's">
+
+The skill here is the **method**: benchmark at your token shape, find goodput under an SLO, convert to money. You can do it two ways without a GPU:
+
+1. **Measure a CPU server.** Run `llama-server` (or Ollama) with a 0.5–1.5B model and load it at increasing concurrency, using the locustfile from module 15 or a loop like `for c in 1 2 4 8; do ... done` with `xargs -P $c curl ...`. Use a smaller shape, for example 500 input / 100 output tokens, so runs finish. For the price, use what a comparable cloud CPU VM costs per hour (look up the hourly price of a 4–8 vCPU instance). You'll get a real, if unflattering, $/1M tokens.
+2. **Borrow GPU numbers.** Take a published throughput figure for a model and GPU you care about (the vLLM/SGLang release blogs, MLPerf Inference results, or a provider's model page), note the token shape and concurrency it was measured at, and pair it with a listed hourly price. Then do Steps 2–3 with those numbers.
+
+Either way, finish by plugging the numbers into the calculator above. **Write down which numbers you measured and which you borrowed.** Published benchmarks usually report peak throughput, not goodput at your SLO, so assume your real figure would be lower (often around half).
+
+</NoGpu>
+
+
+<Step n={1} title="Benchmark at your real token shape">
+
+Pick a realistic input/output length for your use case. Then run the vLLM benchmark at increasing request rates:
+
+```bash
+# server already running: vllm serve Qwen/Qwen2.5-7B-Instruct
+for rate in 1 2 4 8 16 inf; do
+  vllm bench serve \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --dataset-name random \
+    --random-input-len 1500 --random-output-len 300 \
+    --num-prompts 300 --request-rate $rate \
+    --save-result --result-filename bench_rate_$rate.json
+done
+```
+
+Flag names change between vLLM versions; check `vllm bench serve --help`.
+
+</Step>
+
+<Step n={2} title="Find goodput">
+
+Pick an SLO, for example **p95 TTFT under 1 s and p95 inter-token latency under 60 ms**. Find the highest request rate that still meets it. Record its output token throughput. That's your *sellable* throughput.
+
+</Step>
+
+<Step n={3} title="Turn it into money">
+
+Plug the GPU price and the goodput number into the cost calculator above. Then compute $/1M tokens at 100%, 30% and 10% utilization.
+
+</Step>
+
+<Step n={4} title="Compare with an API">
+
+Pick a hosted API with a comparable model (another provider serving the same open model is the fairest comparison). Compute what the same monthly token volume would cost there.
+
+</Step>
+
+<Hint>
+The JSON result files contain fields like `output_throughput`, `p95_ttft_ms` / `median_ttft_ms` and `p95_itl_ms` (names vary slightly by version). `jq 'keys' bench_rate_4.json` shows what's available.
+</Hint>
+
+<Solution>
+
+A simple table makes the answer obvious:
+
+```bash
+for f in bench_rate_*.json; do
+  jq -r --arg f "$f" '[$f, .request_rate, .output_throughput, .p95_ttft_ms, .p95_itl_ms] | @tsv' "$f"
+done | column -t
+```
+
+Typical finding for a 7B model on a single L4/A10G-class GPU with 1500/300 tokens: throughput keeps rising up to a few requests per second, but p95 TTFT blows past 1 s well before peak throughput. Goodput is often around half of the peak number. With an L4 at ~$0.70/h and ~600 output tok/s goodput, cost is ~$0.32/1M output tokens at 100% and ~$1.08 at 30% utilization. Your numbers will differ, which is the point.
+
+</Solution>
+
+</Lab>
+
+## Break-even in code
+
+Sliders are nice; a script you can adapt is better. Change the numbers to match your own benchmark.
+
+<PyRunner
+  title="Break-even and monthly cost table"
+  code={`
+# --- your inputs -------------------------------------------------
+gpu_price_per_hour = 2.50      # $ per GPU-hour
+gpus = 1
+goodput_out_tok_s = 2500       # output tokens/s at your SLO (benchmark!)
+in_out_ratio = 3.0             # input tokens per output token
+api_in_per_m = 0.50            # $ per 1M input tokens
+api_out_per_m = 1.50           # $ per 1M output tokens
+ops_per_month = 500            # storage, monitoring, people time...
+HOURS = 730
+
+self_monthly = gpu_price_per_hour * gpus * HOURS + ops_per_month
+max_out_tokens = goodput_out_tok_s * 3600 * HOURS
+api_cost_per_out_token = (in_out_ratio * api_in_per_m + api_out_per_m) / 1e6
+
+print(f"Self-hosted fixed cost: {self_monthly:,.0f} $/month")
+print(f"Max output tokens/month at 100%: {max_out_tokens/1e9:.2f} B")
+print()
+print(f"{'util':>6} {'out tok/mo':>12} {'self $/1M':>10} {'API $/mo':>10} {'self $/mo':>10}  winner")
+for util in [0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9]:
+    out = max_out_tokens * util
+    self_per_m = self_monthly / out * 1e6
+    api_monthly = out * api_cost_per_out_token
+    winner = "self-host" if self_monthly < api_monthly else "API"
+    print(f"{util:>6.0%} {out/1e6:>10.0f} M {self_per_m:>10.2f} {api_monthly:>10,.0f} {self_monthly:>10,.0f}  {winner}")
+
+break_even = self_monthly / (max_out_tokens * api_cost_per_out_token)
+print()
+print(f"Break-even utilization: {break_even:.0%}" if break_even <= 1 else "Never breaks even at this price.")
+`}
+/>
+
+Exercise: add a second scenario where you run **3 replicas on spot instances at 35% of the on-demand price plus 1 on-demand replica**. What's the new break-even?

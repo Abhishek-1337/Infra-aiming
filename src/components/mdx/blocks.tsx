@@ -112,7 +112,7 @@ export function NoGpu({ title, children }: { title?: string; children: ReactNode
           No GPU?
         </span>
         <span className="text-sm font-semibold">{title ?? "Do this instead"}</span>
-        <Link href="/learn/orientation#no-gpu-guide" className="ml-auto text-xs text-info underline-offset-2 hover:underline">
+        <Link href="/learn/orientation/setup#no-gpu-guide" className="ml-auto text-xs text-info underline-offset-2 hover:underline">
           all no-GPU options →
         </Link>
       </div>

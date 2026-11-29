@@ -1,0 +1,81 @@
+## NCCL across machines
+
+The collectives you met in module 11 work the same across nodes; NCCL picks the algorithm and transport.
+
+- **Rings** pipeline the data around all GPUs. Bandwidth-optimal for big messages, but latency grows with the number of GPUs (2 × (n − 1) steps).
+- **Trees** (double binary trees) need only ~log(n) steps. Better for small messages at large scale. NCCL switches between them by message size (`NCCL_ALGO` overrides it, for experiments only).
+- **algbw vs busbw.** `algbw = bytes / time`. For all-reduce, **busbw = algbw × 2(n − 1)/n**: the traffic each GPU's link actually carries. Compare busbw with the link speed. If it's far below, something's wrong.
+
+Environment variables you will actually type:
+
+| Variable | What it does |
+|---|---|
+| `NCCL_DEBUG=INFO` | Prints topology, chosen transports (`P2P`, `SHM`, `NET/IB`, `NET/Socket`), rings/trees. **Always your first step.** |
+| `NCCL_SOCKET_IFNAME=eth0` | Which interface to use for bootstrap and socket transport (avoid `docker0`, `lo`) |
+| `NCCL_IB_HCA=mlx5_0,mlx5_1` | Which InfiniBand/RoCE adapters to use |
+| `NCCL_P2P_DISABLE=1` / `NCCL_IB_DISABLE=1` | Turn transports off to bisect hangs or check fallbacks |
+| `NCCL_NET_GDR_LEVEL` | When to use GPUDirect RDMA, based on PCIe distance between GPU and NIC |
+
+`GLOO_SOCKET_IFNAME` is the equivalent for the CPU `gloo` backend, which you'll use in the no-GPU labs.
+
+### The cost model you can carry in your head
+
+The classic **alpha-beta** model: one message costs `α + bytes / β` (α = latency, β = bandwidth). A ring all-reduce over `n` GPUs costs about `2(n − 1) · α + 2(n − 1)/n · bytes / β`. Play with it before you pay for a cluster:
+
+<PyRunner
+  title="Ring all-reduce and KV transfer: napkin math"
+  code={`
+# alpha-beta model of a ring all-reduce
+def ring_allreduce(bytes_, n, alpha_s, beta_GBps):
+    return 2 * (n - 1) * alpha_s + 2 * (n - 1) / n * bytes_ / (beta_GBps * 1e9)
+
+links = {                       # (latency per hop, per-GPU bandwidth in GB/s)
+    "NVLink (in node)": (3e-6, 450),
+    "IB NDR (RDMA)":    (5e-6, 50),
+    "TCP 100GbE":       (30e-6, 10),
+}
+hidden, batch, layers = 8192, 16, 80   # Llama-70B-ish decode step
+msg = batch * hidden * 2                # BF16 activations, bytes per all-reduce
+for name, (a, b) in links.items():
+    per = ring_allreduce(msg, 8, a, b)
+    print(f"{name:18s} one all-reduce {per*1e6:7.1f} us | x{2*layers} per token = {2*layers*per*1e3:6.2f} ms")
+
+# Disaggregation: shipping a prompt's KV cache from the prefill node to the decode node
+kv_per_token = 2 * 80 * 8 * 128 * 2      # Llama-70B: 2 x layers x kv_heads x head_dim x BF16 = 320 KiB
+for prompt in [512, 4096, 32768]:
+    size = kv_per_token * prompt
+    print(f"prompt {prompt:6d} tok -> KV {size/1e9:6.2f} GB:",
+          ", ".join(f"{name.split()[0]} {size/(b*1e9)*1e3:7.1f} ms" for name, (a, b) in links.items()))
+# Try: TP=8 across nodes (put "IB" numbers into the first loop). Is ~0.3 ms/token of comms OK?
+# Try: FP8 KV cache (halve kv_per_token). Try: a model with 4x fewer KV heads.
+`}
+/>
+
+## Multi-node serving in practice
+
+The standard recipe for a model that needs more than one node: **tensor parallel inside each node, pipeline parallel across nodes.** TP's all-reduces stay on NVLink; only PP's occasional activation hand-offs cross the slower network.
+
+With vLLM this is usually done on a **Ray** cluster (check the vLLM docs for your version; the details move):
+
+```bash
+# node 0 (head)
+ray start --head --port=6379
+# node 1..N (workers)
+ray start --address=<head-ip>:6379
+# on the head: 2 nodes x 8 GPUs, TP inside the node, PP across nodes
+vllm serve deepseek-ai/DeepSeek-V3 \
+  --tensor-parallel-size 8 --pipeline-parallel-size 2 \
+  --distributed-executor-backend ray
+```
+
+Every node needs the **same** model files, image and library versions, and the right `NCCL_SOCKET_IFNAME` / `NCCL_IB_HCA`. Most "multi-node vLLM hangs at startup" stories are a version mismatch, a firewall between nodes, or NCCL choosing the wrong interface.
+
+<Callout type="tip" title="Predict, then check">
+
+Open the planner below. Predict: for Llama 3.1 405B on 16× H100 (2 nodes), what does TP=16 over the node-to-node link cost per token compared with TP=8 × PP=2? Pick "100 GbE between nodes" as the interconnect for the cross-node case. Then try it.
+
+</Callout>
+
+<ParallelismViz />
+
+Things to notice: TP across the slow link puts communication in charge of the step time. PP=2 adds only one hand-off per token, but it does nothing for single-request latency. With many requests in flight, both stages stay busy.

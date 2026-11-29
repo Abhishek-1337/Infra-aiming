@@ -1,0 +1,32 @@
+## Layer 3: GPU metrics (DCGM)
+
+NVIDIA's **DCGM exporter** publishes GPU metrics for Prometheus (installed by the GPU Operator on Kubernetes, or as a standalone container).
+
+| Metric | What it really tells you |
+|---|---|
+| `DCGM_FI_DEV_GPU_UTIL` | % of time **any** kernel was running. 100% can still mean the GPU is mostly idle inside. Treat with suspicion. |
+| `DCGM_FI_PROF_SM_ACTIVE` | Fraction of streaming multiprocessors with work. Better "how busy" signal. |
+| `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` | Tensor core activity: are the expensive units doing matrix math? |
+| `DCGM_FI_PROF_DRAM_ACTIVE` | Memory bandwidth utilization. High during decode (module 03). |
+| `DCGM_FI_DEV_FB_USED` / `_FREE` | GPU memory. vLLM pre-allocates ~90%, so this looks "full" even when idle. That's expected. |
+| `DCGM_FI_DEV_POWER_USAGE`, `DCGM_FI_DEV_GPU_TEMP` | Thermal throttling, dying fans, power capping |
+| `DCGM_FI_DEV_XID_ERRORS` | Hardware/driver errors. Some XIDs mean "drain this node now". |
+
+<Callout type="warn" title="The GPU utilization trap">
+`nvidia-smi` and `DCGM_FI_DEV_GPU_UTIL` show "100%" for a server decoding at batch size 1, which is using a tiny fraction of the GPU's compute. Never use GPU utilization alone to argue that a GPU is "full". Look at batch size, SM activity, DRAM activity and tokens/s.
+</Callout>
+
+## Layer 4: cost and efficiency
+
+Two numbers to put on every dashboard:
+
+- **Output tokens/s per GPU**: `sum(rate(vllm:generation_tokens_total[5m])) / count(DCGM_FI_DEV_GPU_UTIL)`.
+- **Cost per 1M tokens**: GPU $/hour divided by tokens per hour, times 1M (module 17 does this properly).
+
+These turn "the GPUs look busy" into "we're spending $4 per million tokens at 30% average load".
+
+## Traces and logs
+
+- **Tracing.** vLLM can emit OpenTelemetry traces (`--otlp-traces-endpoint`). Combined with traces from your gateway and app, you can see where a slow request spent its time: auth, routing, queueing, prefill, decode, or your own RAG retrieval.
+- **Logs.** vLLM's periodic stats line (`Avg prompt throughput… Running: N reqs, Waiting: M reqs, GPU KV cache usage: X%`) is a free mini-dashboard.
+- **Privacy.** Prompts and completions are user data. Don't log them by default; if you must (for debugging or evals), sample, redact, set retention, and restrict access.

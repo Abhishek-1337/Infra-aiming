@@ -1,0 +1,39 @@
+## Interconnects: the number nobody puts on the slide
+
+| Link | Rough bandwidth (per GPU, per direction) | Where |
+|---|---|---|
+| HBM (on-GPU memory) | 2,000–8,000 GB/s | Inside the GPU |
+| NVLink 4 (H100) | ~450 GB/s | GPUs in one HGX/DGX node |
+| NVLink 5 (B200) | ~900 GB/s | Blackwell nodes |
+| PCIe 5.0 x16 | ~64 GB/s theoretical | Consumer / most cloud "PCIe" GPU instances |
+| PCIe 4.0 x16 | ~32 GB/s theoretical | Older servers, RTX 4090 |
+| InfiniBand NDR / RoCE 400G | ~50 GB/s | Between nodes |
+
+Notice the cliff: NVLink is roughly 10× PCIe, and on-GPU memory is roughly 10× NVLink. Tensor parallelism across PCIe-only GPUs works, but you'll often get better results with fewer, bigger GPUs or with PP.
+
+<Callout type="warn" title="Read the instance spec carefully">
+Cloud "8× H100" can mean SXM GPUs on NVLink (fast all-reduce) or PCIe cards (much slower GPU-to-GPU). Run `nvidia-smi topo -m`: `NV#` between two GPUs means NVLink, `PIX`/`PXB`/`PHB`/`SYS` mean traffic goes over PCIe and possibly the CPU.
+</Callout>
+
+## NCCL: the library doing the talking
+
+Almost every multi-GPU job on NVIDIA hardware uses **NCCL** (pronounced "nickel") for collectives: all-reduce, all-gather, reduce-scatter, all-to-all. It discovers the topology, picks rings or trees, and uses NVLink, PCIe, or InfiniBand/RoCE as available.
+
+Useful environment variables when things go wrong:
+
+- `NCCL_DEBUG=INFO`: prints which transport (NVLink "P2P", SHM, NET) it chose. Your first debugging step.
+- `NCCL_P2P_DISABLE=1`: forces no direct GPU-to-GPU copies. A common workaround for broken P2P on consumer cards or some VMs (slower, but it stops hangs).
+- `NCCL_SOCKET_IFNAME=eth0`: which network interface to use between nodes.
+
+## Predict, then plan
+
+Predict first: Llama 3.1 70B on H100s with NVLink. Will TP=4 or TP=8 give the lower per-token latency? Now switch the interconnect to PCIe 4. Does your answer change? Write it down, then try.
+
+<ParallelismViz />
+
+Things to notice:
+
+- With NVLink, going from TP=4 to TP=8 still helps latency, but less than 2×, because communication grows as a share of each step.
+- On PCIe, communication can dominate. Sometimes TP=2 × PP=2 beats TP=4.
+- PP never lowers per-token latency in this model; it only lets the model fit.
+- Raise the batch: all-reduce messages grow with batch size, so communication cost goes up too.

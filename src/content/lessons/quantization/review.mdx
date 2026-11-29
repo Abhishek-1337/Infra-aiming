@@ -1,0 +1,58 @@
+<Notebook id="quantization-notes" prompt="Your quantization table (size, pp, tg, perplexity / GSM8K) and your recommendation:" />
+
+<Curiosity>
+
+- A 70B model at 4-bit (~40 GB) vs a 32B at 8-bit (~33 GB): which is better on your eval? The answer changes by task. Find a leaderboard or run both.
+- Why do small models degrade more under quantization than big ones? Think about redundancy per parameter.
+- Look at `quantization_config` in the `config.json` of an AWQ or GPTQ repo. What's the group size? Is it symmetric? Which layers are left unquantized (hint: often `lm_head`)?
+- FP4 (NVFP4, MXFP4) is native on Blackwell GPUs. What does a 4-bit *float* buy over a 4-bit integer with a scale?
+
+</Curiosity>
+
+<Quiz
+  id="quantization"
+  questions={[
+    {
+      q: "Why does weight-only 4-bit quantization speed up batch-1 decode?",
+      options: ["It reduces FLOPs by 4×", "Decode is memory-bound and there are ~3.5× fewer bytes to read", "It shortens the prompt", "It disables the KV cache"],
+      answer: 1,
+      explain: "Fewer bytes per weight means less time streaming weights from HBM for every token."
+    },
+    {
+      q: "What problem does per-group scaling (e.g. group size 128) solve?",
+      options: ["It makes the model smaller", "It limits the damage from outliers to their own group instead of the whole tensor", "It removes the need for calibration", "It converts integers to floats"],
+      answer: 1,
+      explain: "One huge value only inflates the scale of its group, so other weights keep their resolution."
+    },
+    {
+      q: "Your model is served on an older A100 and you need it smaller. Which is the more natural choice?",
+      options: ["FP8 W8A8 with FP8 tensor cores", "AWQ or GPTQ 4-bit weight-only", "GGUF Q2_K", "FP32"],
+      answer: 1,
+      explain: "A100 has no FP8 tensor cores; 4-bit weight-only formats with good kernels are the standard there."
+    },
+    {
+      q: "What does Q4_K_M mean in a GGUF filename?",
+      options: ["4 GB, Kubernetes, Medium", "~4-bit K-quant, medium mix of precisions", "Quantized 4 times", "4 KV heads, mixed"],
+      answer: 1,
+      explain: "K-quants are llama.cpp's block-wise schemes; M is the medium-size mix."
+    },
+    {
+      q: "The best evidence that a quantized model is good enough for your product is…",
+      options: ["It answers 'hello' correctly", "Its perplexity on WikiText", "Its score on an eval set built from your own real prompts", "Its file size"],
+      answer: 2,
+      explain: "Perplexity and public benchmarks are useful signals, but your own task eval is what decides."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "A Visual Guide to Quantization (Maarten Grootendorst)", url: "https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization", type: "blog", note: "Beautifully illustrated tour of the whole field." },
+    { title: "AWQ: Activation-aware Weight Quantization", url: "https://arxiv.org/abs/2306.00978", type: "paper", note: "Why protecting 1% of channels matters." },
+    { title: "GPTQ: Accurate Post-Training Quantization", url: "https://arxiv.org/abs/2210.17323", type: "paper", note: "The error-compensating approach." },
+    { title: "SmoothQuant", url: "https://arxiv.org/abs/2211.10438", type: "paper", note: "Making activations quantizable for W8A8." },
+    { title: "vLLM docs: quantization", url: "https://docs.vllm.ai/en/latest/features/quantization/", type: "docs", note: "Which methods are supported on which hardware." },
+    { title: "llm-compressor", url: "https://github.com/vllm-project/llm-compressor", type: "repo", note: "Produce your own FP8 / INT8 / INT4 checkpoints for vLLM." },
+    { title: "lm-evaluation-harness", url: "https://github.com/EleutherAI/lm-evaluation-harness", type: "repo", note: "The standard tool for benchmark evals." }
+  ]}
+/>

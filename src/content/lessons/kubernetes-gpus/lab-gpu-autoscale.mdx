@@ -1,0 +1,121 @@
+<Lab id="kubernetes-gpus-gpu-path" title="GPU path: GPU Operator, vLLM and queue-based autoscaling" level="advanced" time="2–3 h" env="a k8s cluster with 1–2 GPU nodes (GKE/EKS/AKS node pool, or k3s on a rented GPU VM)">
+
+<NoGpu title="Fake the GPUs on kind and do everything except the CUDA part">
+
+You can't install the GPU Operator without NVIDIA hardware, but scheduling, taints, storage, probes and queue-based autoscaling don't need a real GPU. Do this lab on the kind cluster from the CPU path:
+
+1. **Make the node advertise 4 "GPUs"** as an extended resource ([Kubernetes docs](https://kubernetes.io/docs/tasks/administer-cluster/extended-resource-node/)):
+
+   ```bash
+   kubectl proxy &
+   NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+   curl -s -X PATCH -H "Content-Type: application/json-patch+json" \
+     --data '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"4"}]' \
+     http://localhost:8001/api/v1/nodes/$NODE/status
+   kubectl describe node $NODE | grep nvidia.com/gpu   # shows 4 in Capacity and Allocatable
+   kubectl taint nodes $NODE nvidia.com/gpu=present:NoSchedule
+   ```
+
+2. **Step 1 instead:** apply the `gpu-smoke` pod but swap the image for `busybox` and the command for `["sh","-c","echo scheduled on a GPU node"]`. It schedules because it requests `nvidia.com/gpu: 1` *and* tolerates the taint. Remove the toleration and watch it stay `Pending`.
+3. **Step 2 instead:** keep the Deployment's `nvidia.com/gpu: 1` limit and toleration, but run a CPU server: either the llama.cpp/Ollama container from the CPU lab, or [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim), which fakes vLLM's OpenAI API **and** its `vllm:*` metrics with latency you configure (check its README for the current image and flags). Scale to 5 replicas: one stays `Pending` with `Insufficient nvidia.com/gpu`, exactly like a full GPU cluster.
+4. **Step 3 works unchanged** against the simulator, because the KEDA query on `vllm:num_requests_waiting` sees the same metric names. Use a load generator (locust, k6, or a curl loop) instead of `vllm bench serve` if you don't want vLLM installed.
+
+**What you can't reproduce:** driver/toolkit installation, real model load and CUDA graph capture times, GPU memory OOMs, DCGM metrics. For a fuller fake with GPU nodes and metrics, try [run-ai/fake-gpu-operator](https://github.com/run-ai/fake-gpu-operator). Read the GPU Operator docs, and do the real version later in one short rented session.
+
+</NoGpu>
+
+
+<Step n={1} title="Verify the GPU plumbing">
+
+Install the GPU Operator (skip parts your cloud pre-installs), then run a test pod:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: { name: gpu-smoke }
+spec:
+  restartPolicy: Never
+  tolerations: [{ key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }]
+  containers:
+    - name: cuda
+      image: nvidia/cuda:12.4.1-base-ubuntu22.04
+      command: ["nvidia-smi"]
+      resources: { limits: { nvidia.com/gpu: 1 } }
+```
+
+`kubectl logs gpu-smoke` should print the familiar `nvidia-smi` table.
+
+</Step>
+
+<Step n={2} title="Deploy vLLM">
+
+Create the HF token secret and a PVC named `hf-cache`, then apply the Deployment and Service from this module. Watch startup with `kubectl logs -f deploy/vllm-qwen`. Time how long it takes from `kubectl apply` to Ready, then delete the pod and time it again.
+
+</Step>
+
+<Step n={3} title="Install Prometheus and KEDA, then autoscale on queue depth">
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo add kedacore https://kedacore.github.io/charts
+helm install prometheus prometheus-community/prometheus -n monitoring --create-namespace
+helm install keda kedacore/keda -n keda --create-namespace
+```
+
+Make Prometheus scrape the pod (annotation `prometheus.io/scrape: "true"`, `prometheus.io/port: "8000"`, `prometheus.io/path: /metrics` work with that chart's default config), apply the `ScaledObject` from above, then hammer the service with `vllm bench serve --request-rate 50` from a pod inside the cluster.
+
+</Step>
+
+<Hint>
+If the pod stays `Pending`, run `kubectl describe pod` and read Events: `Insufficient nvidia.com/gpu` means the device plugin isn't advertising GPUs (check the operator pods) or all GPUs are taken; `untolerated taint` means you forgot the toleration. If KEDA does nothing, run the PromQL query by hand in the Prometheus UI first.
+</Hint>
+
+<Solution>
+
+Expected observations: the first start is dominated by model download, the second (with the PVC cache) by loading weights onto the GPU and CUDA graph capture, usually tens of seconds for a small model. Under load, `vllm:num_requests_waiting` rises, KEDA scales to 2+ replicas, and new replicas stay `Pending` until a GPU is free (or a new node arrives via the cluster autoscaler). The time between "queue grew" and "new replica Ready" is your real scaling latency; compare it with the PyRunner simulation above.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 13" title="Containerize tinyserve and autoscale it on its queue">
+
+Deploy your own engine next to vLLM. A container image for the CPU path:
+
+```dockerfile
+# tinyserve/Dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+# CPU-only torch keeps the image ~1 GB instead of ~6 GB. For NVIDIA GPUs, start FROM a pytorch/pytorch CUDA image instead.
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+COPY pyproject.toml README.md ./
+COPY tinyserve ./tinyserve
+RUN pip install --no-cache-dir . && useradd -m app
+USER app
+ENV HF_HOME=/models
+EXPOSE 8000
+CMD ["python", "-m", "tinyserve.server", "--host", "0.0.0.0", "--port", "8000", \
+     "--model", "HuggingFaceTB/SmolLM2-135M-Instruct", "--max-num-seqs", "16"]
+```
+
+```bash
+docker build -t tinyserve:0.1 tinyserve/ && kind load docker-image tinyserve:0.1
+```
+
+In the Deployment, the parts that matter:
+
+- **`--host 0.0.0.0`.** The default `127.0.0.1` is unreachable from the Service. This is the classic first bug.
+- **Probes on `/health`.** tinyserve loads the model *before* it opens the port, so a `startupProbe` (generous `failureThreshold`) gates traffic until the weights are in memory. The `readinessProbe` and `livenessProbe` then hit the same endpoint.
+- **A volume at `/models`** (a PVC or `emptyDir`) so restarts don't re-download the weights.
+- **`resources.requests`/`limits`.** CPU and memory for the CPU path, or `nvidia.com/gpu: 1` (real or faked) for the GPU path.
+
+Then scale on tinyserve's own queue. Its metrics mirror vLLM's names, so the `ScaledObject` above changes in one line:
+
+```yaml
+        query: sum(tinyserve:num_requests_waiting)
+        threshold: "4"
+```
+
+Load it with `python -m tinyserve.bench --base-url http://<service>:8000/v1 --model HuggingFaceTB/SmolLM2-135M-Instruct --concurrency 64 --num-prompts 1000`, run from a pod in the cluster. Measure how long it takes from the queue growing to a new pod being Ready, and where that time goes: image pull, model load, probes. That number decides how early your autoscaler has to react.
+
+</Project>

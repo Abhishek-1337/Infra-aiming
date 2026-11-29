@@ -1,0 +1,59 @@
+<Curiosity>
+
+- Put **two** routers in front of the same replicas, each with `least_outstanding`. Each router only sees its own in-flight requests. What goes wrong, and why does `power_of_two` cope better?
+- Prefix affinity hashes the first 256 *characters*. What happens with a chat app whose system prompt is the same for everyone but which puts a timestamp at the very start of it? (This happens in real deployments.)
+- Your fair scheduler counts **tokens**. Should a 10k-token prompt (prefill: compute-bound, fast per token) count the same as 10k generated tokens (decode: memory-bound, slow per token)? What would a fairer unit of cost be?
+- Kubernetes rolls out a new version and a replica disappears. With consistent hashing, which prefixes lose their cache? With `hash(prefix) % N`, which ones do?
+- What should a router do when *every* replica returns 429? Retry? Queue? Pass the 429 on? Which choice keeps the system stable?
+
+</Curiosity>
+
+<Notebook id="scheduling-load-balancing-notes" prompt="Your fairness, starvation, admission-control and router numbers, and the one-sentence 'why' for each:" />
+
+<Quiz
+  id="scheduling-load-balancing"
+  questions={[
+    {
+      q: "With strict priority and a constant stream of high-priority requests, what happens to low-priority requests, and what's the standard fix?",
+      options: ["They run at half speed; add more replicas", "They can wait forever (starvation); aging raises their effective priority the longer they wait", "They are rejected with 429; raise the queue limit", "Nothing, because priority only affects preemption"],
+      answer: 1,
+      explain: "Strict priority only serves low-priority work when there is no high-priority work. Aging makes waiting time count, so every request is eventually served."
+    },
+    {
+      q: "Why does round robin perform badly for LLM serving compared to web serving?",
+      options: ["It's slower to compute", "LLM request costs are heavy-tailed, so equal request counts mean very unequal work", "It doesn't support streaming", "It breaks TLS"],
+      answer: 1,
+      explain: "Round robin balances request counts. When one request costs 200× another, balanced counts can mean badly unbalanced work."
+    },
+    {
+      q: "Prefix-aware routing gives the biggest gain when…",
+      options: ["Every request has a unique prompt", "Requests share long prefixes and each replica's KV cache can't hold all of them", "There is only one replica", "Prompts are very short"],
+      answer: 1,
+      explain: "If every replica can cache every prefix, any policy eventually gets hits. Affinity matters when cache capacity is scarce, which in production it always is."
+    },
+    {
+      q: "What does 'bounded load' add to consistent hashing?",
+      options: ["Encryption of the routing key", "A cap on each replica's load relative to the average, so a hot key spills to the next replica on the ring", "Automatic autoscaling", "Session cookies"],
+      answer: 1,
+      explain: "Pure consistent hashing sends every request for a hot prefix to one replica. Bounded loads skip replicas above c × average load."
+    },
+    {
+      q: "A server is overloaded. Why is returning 429 + Retry-After better than queueing every request?",
+      options: ["It increases throughput", "It keeps latency bounded for accepted requests and gives clients, routers and autoscalers an honest, immediate signal", "It saves GPU memory permanently", "HTTP requires it"],
+      answer: 1,
+      explain: "Throughput is the same either way. An unbounded queue makes everyone slow and invites timeouts and retry storms. Rejecting early keeps the system stable."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI '22)", url: "https://www.usenix.org/conference/osdi22/presentation/yu", type: "paper", note: "Iteration-level scheduling, the basis of every policy in this module." },
+    { title: "Mitzenmacher: The Power of Two Choices in Randomized Load Balancing", url: "https://www.eecs.harvard.edu/~michaelm/postscripts/mythesis.pdf", type: "paper", note: "Why sampling two queues is almost as good as checking them all." },
+    { title: "Consistent Hashing with Bounded Loads (Google Research blog)", url: "https://research.google/blog/consistent-hashing-with-bounded-loads/", type: "blog", note: "The algorithm behind prefix_affinity's overflow rule, with the paper linked." },
+    { title: "Kubernetes Gateway API Inference Extension", url: "https://gateway-api-inference-extension.sigs.k8s.io/", type: "docs", note: "InferencePool and model-aware endpoint picking on Kubernetes gateways." },
+    { title: "llm-d", url: "https://github.com/llm-d/llm-d", type: "repo", note: "Kubernetes-native distributed inference with a cache- and load-aware scheduler." },
+    { title: "vLLM production-stack", url: "https://github.com/vllm-project/production-stack", type: "repo", note: "Reference deployment with a router (round-robin, session, prefix-aware) and observability." },
+    { title: "SGLang router", url: "https://docs.sglang.ai/router/router.html", type: "docs", note: "Cache-aware load balancing with an approximate radix tree per worker." }
+  ]}
+/>

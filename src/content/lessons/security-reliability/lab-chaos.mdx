@@ -1,0 +1,67 @@
+<Lab id="security-reliability-chaos" title="Break your own LLM service (gently)" level="intermediate" time="60–90 min" env="a GPU VM or Kubernetes cluster running vLLM, plus a load generator (from module 15)">
+
+<NoGpu title="Break a CPU server or a simulator instead">
+
+Every failure in this lab is about queues, restarts and memory, not CUDA. Run 2 replicas of a CPU model server behind the gateway from module 16, or on the kind cluster from module 13:
+
+```bash
+# two small replicas, each with 2 parallel slots and a deliberately small shared context
+docker run -d --name llm-a -p 8001:8080 ghcr.io/ggml-org/llama.cpp:server \
+  -hf Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M --host 0.0.0.0 --port 8080 -np 2 -c 4096 --metrics
+docker run -d --name llm-b -p 8002:8080 ghcr.io/ggml-org/llama.cpp:server \
+  -hf Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M --host 0.0.0.0 --port 8080 -np 2 -c 4096 --metrics
+```
+
+- **Step 2:** `docker kill llm-a` mid-load, then `docker start llm-a` and time how long it takes to be ready again.
+- **Step 3:** CPU servers saturate at a handful of users, so 2× capacity is easy to reach with locust.
+- **Step 4:** with `-c 4096` split across the slots, a long prompt fills a slot's context. Watch the metrics for requests waiting or deferred, and check what happens to short requests.
+- **Simulate an OOM** by restarting a replica with a memory cap below what the model needs (`docker run --memory=300m ...`). You'll see exit code 137, just like a CUDA OOM taking down a pod.
+
+[llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim) is even better for Steps 1–3: set a long TTFT and low max concurrency and you get overload behaviour with real `vllm:*` metric names, no model required.
+
+You can't reproduce GPU-specific failures (Xid errors, ECC, thermal throttling, NCCL hangs). Read about them in the Go deeper links and add them to your runbook from the docs.
+
+</NoGpu>
+
+
+<Step n={1} title="Get a baseline">
+
+Run a steady load test at ~50% of your measured capacity and record p95 TTFT and error rate.
+
+</Step>
+
+<Step n={2} title="Kill a replica mid-load">
+
+With 2+ replicas behind a service or gateway, delete one pod (`kubectl delete pod <name>`) or stop one container. Watch: do in-flight streams break? How long until the replacement is ready? Did clients retry?
+
+</Step>
+
+<Step n={3} title="Overload it">
+
+Ramp the load to 2× capacity for 2 minutes, then back to 50%. Does latency recover immediately once load drops, or does it stay bad?
+
+</Step>
+
+<Step n={4} title="Exhaust the KV cache">
+
+Send a handful of requests with very long prompts and large `max_tokens` while normal traffic runs. Watch the `vllm:num_requests_waiting` and KV cache usage metrics. What happens to the small requests?
+
+</Step>
+
+<Hint>
+vLLM exposes `vllm:kv_cache_usage_perc` (older versions: `vllm:gpu_cache_usage_perc`), `vllm:num_requests_running`, `vllm:num_requests_waiting` and preemption counters on `/metrics`. If a metric name isn't there, `curl -s localhost:8000/metrics | grep -i cache` to find the current name.
+</Hint>
+
+<Solution>
+
+What you'll usually see:
+
+- **Replica kill:** streams on that pod break mid-response. Clients without retry logic show errors. The replacement takes minutes because it reloads weights, so the remaining replica briefly runs hotter. Fixes: a `preStop` hook plus a long `terminationGracePeriodSeconds` so draining pods finish in-flight streams, PodDisruptionBudgets, and N+1 capacity.
+- **Overload:** the waiting queue grows; TTFT climbs into tens of seconds. If clients retry aggressively, latency stays bad after the load drops. Fixes: gateway concurrency limits, fast `429`s, backoff with jitter on the client.
+- **KV exhaustion:** long requests take most of the cache; the scheduler queues or preempts others and small requests suffer. Fixes: cap `--max-model-len` per deployment, route long-context traffic to a separate pool, and per-tenant token limits.
+
+Write each finding as a one-line runbook entry: *symptom → metric to check → action*.
+
+</Solution>
+
+</Lab>

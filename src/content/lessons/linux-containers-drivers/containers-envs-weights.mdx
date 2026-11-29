@@ -1,0 +1,204 @@
+## Containers and GPUs
+
+A container is just a process with its own filesystem view and namespaces. GPUs are device files (`/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-uvm`) plus driver libraries (`libcuda.so`) on the host. The **NVIDIA Container Toolkit** is the glue: when you say `--gpus all`, it mounts those device files and injects the host's driver libraries into the container at start time.
+
+```bash
+docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+```
+
+If that prints the same table as the host, the plumbing works. Useful variants:
+
+```bash
+docker run --gpus '"device=0"' ...          # only GPU 0
+docker run --gpus 2 ...                     # any two GPUs
+docker run -e NVIDIA_VISIBLE_DEVICES=1 ...  # env-var style, used by Kubernetes too
+```
+
+Inside a process, `CUDA_VISIBLE_DEVICES=1,3` renumbers what the process sees: physical GPU 1 becomes `cuda:0`. That's a frequent source of "why is it using the wrong GPU" confusion.
+
+<Callout type="warn" title="Shared memory">
+PyTorch DataLoaders and NCCL use `/dev/shm`. Docker's default is 64 MB, which causes cryptic crashes with multi-GPU or multi-worker jobs. Add `--ipc=host` or `--shm-size=16g`. vLLM's own docs use `--ipc=host` for exactly this reason.
+</Callout>
+
+## Python environments that don't hurt
+
+The GPU stack is picky, so pin things:
+
+- Use one virtualenv per project (`uv venv`, then `uv pip install ...`). Never `sudo pip`.
+- PyTorch wheels encode the CUDA version: `torch==2.x+cu124`. Install from the matching index (`--index-url https://download.pytorch.org/whl/cu124`) or let a package like vLLM pull a matching one.
+- Big frameworks like vLLM pin exact torch versions. Install vLLM **first** in a fresh env, then add other things.
+- For servers, prefer the official images (`vllm/vllm-openai`, `ghcr.io/ggml-org/llama.cpp:server-cuda`). Someone else solved the compatibility matrix for you.
+
+## Disks and model weights
+
+Models are big and you'll download them many times unless you plan for it.
+
+- The Hugging Face cache lives in `~/.cache/huggingface/hub` by default. Set `HF_HOME=/data/hf` to put it on a big disk.
+- **Mount the cache into containers** (`-v /data/hf:/root/.cache/huggingface`) so restarts don't re-download 16 GB.
+- Cloud instances often have a small root disk and a big ephemeral NVMe. Check with `df -h` and `lsblk` before downloading a 140 GB model.
+- Loading speed is mostly disk speed: 16 GB from a network disk at 200 MB/s is 80 seconds; from local NVMe at 3 GB/s it's ~5 seconds. This matters a lot for autoscaling later (module 13).
+
+<Lab id="linux-containers-drivers-inspect" title="Inspect a GPU machine from the ground up" level="beginner" time="30 min" env="any Linux machine with an NVIDIA GPU (rented, or a Colab notebook with `!` commands)">
+
+<NoGpu title="Do the whole lab in a free Colab or Kaggle notebook">
+
+Pick **Runtime → Change runtime type → T4 GPU** (Colab) or **Accelerator → GPU T4** (Kaggle). Everything except a second terminal works from cells:
+
+```bash
+!nvidia-smi
+!cat /proc/driver/nvidia/version
+!nvcc --version || echo "no nvcc"
+!ls -l /dev/nvidia*
+!python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+PyTorch is preinstalled, so skip `uv`. For step 4 there's no second terminal: start `!nohup nvidia-smi dmon -s pucm -c 30 > dmon.log 2>&1 &`, run the matmul cell, then `!cat dmon.log`. Note: **T4 has no fast BF16**, so use `dtype=torch.float16` in the matmul.
+
+**Truly no GPU at all?** Run steps 1–3 on your laptop anyway and record *how* each one fails (`nvidia-smi: command not found`, `torch.cuda.is_available() == False`). Those failures are the exact symptoms you'll debug later. Then read the sample `nvidia-smi` output above field by field.
+
+</NoGpu>
+
+<Step n={1} title="Driver and hardware">
+
+```bash
+nvidia-smi
+cat /proc/driver/nvidia/version
+lspci | grep -i nvidia
+```
+
+Write down: GPU model, VRAM, driver version, and the max CUDA version.
+
+</Step>
+
+<Step n={2} title="Find the libraries">
+
+```bash
+ldconfig -p | grep -E "libcuda\.so|libnvidia-ml"
+ls -l /dev/nvidia*
+which nvcc || echo "no CUDA toolkit compiler, that's fine"
+```
+
+</Step>
+
+<Step n={3} title="Check PyTorch's view">
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install torch
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+Compare `torch.version.cuda` (runtime the wheel was built for) with the driver's max CUDA version.
+
+</Step>
+
+<Step n={4} title="Watch the GPU work">
+
+In one terminal run `nvidia-smi dmon -s pucm`. In another:
+
+```bash
+python -c "
+import torch, time
+a = torch.randn(8192, 8192, device='cuda', dtype=torch.bfloat16)
+t = time.time()
+for _ in range(200): b = a @ a
+torch.cuda.synchronize(); print('done in', time.time() - t, 's')
+"
+```
+
+What happens to power draw and SM clock while it runs?
+
+</Step>
+
+<Hint>
+On Colab, prefix shell commands with `!` in a cell. `ldconfig` paths may differ; on Colab the driver libs live under `/usr/lib64-nvidia`.
+</Hint>
+
+<Solution>
+
+You should see that the driver's CUDA version is greater than or equal to `torch.version.cuda`, otherwise `is_available()` would be False. `/dev/nvidia0`, `/dev/nvidiactl` and `/dev/nvidia-uvm` are the device files containers need. During the matmul loop, power should jump close to the cap and the SM clock should rise to its boost value. That's what "real" GPU work looks like, as opposed to 100% GPU-Util at low power.
+
+Each 8192² BF16 matmul is 2 × 8192³ ≈ 1.1 TFLOP, so 200 of them ≈ 220 TFLOP. Divide by your time to get achieved TFLOP/s and compare with the spec sheet (module 02).
+
+</Solution>
+
+</Lab>
+
+<Lab id="linux-containers-drivers-docker" title="GPUs in Docker, and breaking it on purpose" level="beginner" time="45 min" env="Linux GPU host with Docker (most GPU cloud VMs have it)">
+
+<NoGpu title="Practise the container half on your laptop">
+
+Colab and Kaggle don't run Docker, so this lab needs a GPU VM for the full experience. Without one, you can still learn most of it with Docker on your laptop:
+
+```bash
+# 1. What the error looks like when the toolkit isn't there (you'll see this in production)
+docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+#    -> could not select device driver "" with capabilities: [[gpu]]
+
+# 2. The image ships the CUDA *runtime* env, but not the driver or nvidia-smi
+docker run --rm nvidia/cuda:12.4.1-base-ubuntu22.04 bash -c 'env | grep -i cuda; which nvidia-smi || echo "no nvidia-smi in the image"'
+
+# 3. Compare image sizes: base vs runtime vs devel (the devel image has nvcc)
+docker pull nvidia/cuda:12.4.1-runtime-ubuntu22.04
+docker images nvidia/cuda
+```
+
+Observe: `NVIDIA_VISIBLE_DEVICES` and `NVIDIA_DRIVER_CAPABILITIES` are set in the image. Those are the hints the toolkit reads to decide what to inject. On a Mac, note that **Docker Desktop can't pass the Apple GPU into Linux containers**. That's why local LLM tools on Mac run natively, not in Docker.
+
+When you get a short GPU VM session (module 04 or 06), spend 10 minutes running steps 1–3 here for real.
+
+</NoGpu>
+
+<Step n={1} title="Install / verify the NVIDIA Container Toolkit">
+
+Follow the official install guide for your distro (link in Go deeper), then:
+
+```bash
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
+docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+```
+
+</Step>
+
+<Step n={2} title="Break it: no GPU flag">
+
+```bash
+docker run --rm nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+docker run --rm pytorch/pytorch python -c "import torch; print(torch.cuda.is_available())"
+```
+
+Note the exact error messages. You'll see them again in production.
+
+</Step>
+
+<Step n={3} title="Pick one GPU and look inside">
+
+```bash
+docker run --rm --gpus '"device=0"' nvidia/cuda:12.4.1-base-ubuntu22.04 \
+  bash -c "ls -l /dev/nvidia*; ldconfig -p | grep libcuda"
+```
+
+Which files did the toolkit inject?
+
+</Step>
+
+<Step n={4} title="Break it: image too new for the driver">
+
+Look up the newest `nvidia/cuda` tag on Docker Hub. If its CUDA version is greater than your driver's max, run a CUDA sample or PyTorch build from it and read the error. If your driver is very new, just reason about what would happen.
+
+</Step>
+
+<Hint>
+If `--gpus` gives `could not select device driver "" with capabilities: [[gpu]]`, the toolkit isn't configured for Docker. Re-run `nvidia-ctk runtime configure` and restart Docker.
+</Hint>
+
+<Solution>
+
+- Without `--gpus`, `nvidia-smi` isn't even found (the binary is injected by the toolkit, it's not in the base image), and PyTorch prints `False`.
+- With `--gpus`, you'll see `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-uvm` (and friends) plus `libcuda.so.1` mounted from the host driver.
+- Too-new image: errors like `CUDA driver version is insufficient for CUDA runtime version` or `forward compatibility was attempted on non supported HW`. Fix: upgrade the host driver, or use an image built against an older CUDA.
+
+</Solution>
+
+</Lab>

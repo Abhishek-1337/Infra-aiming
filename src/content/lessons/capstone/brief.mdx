@@ -1,0 +1,92 @@
+## The brief
+
+Build a **small but real self-hosted LLM platform** and write it up like a professional would. By the end you'll have something you can demo, measure and defend in an interview:
+
+- Two or more models served by an inference engine on GPUs (or one model with several LoRA adapters)
+- An OpenAI-compatible **gateway** in front with API keys, per-key token limits and a fallback route
+- Running on **Kubernetes** with health checks, model caching and autoscaling
+- **Metrics and dashboards** for the engine and the GPUs, with SLOs you chose
+- A **load test** that finds the knee of the latency curve
+- A **cost report**: $/1M tokens and a self-host vs API recommendation
+- A short **design doc** and a **benchmark report**
+
+<Callout type="tip" title="Scope it to your budget">
+Everything here works on a single rented GPU node (one L4, A10G or RTX 4090 is enough) running k3s, with small models (0.5B–8B, quantized where needed). Batch your GPU time: do the design, manifests and dashboards on your laptop with a CPU-only kind cluster first, then rent the GPU for focused sessions. Budget: roughly $15–40 of GPU time.
+</Callout>
+
+
+## No-GPU edition
+
+No GPU budget at all? Build the **same platform on your laptop**. Almost everything a reviewer cares about (architecture, Kubernetes manifests, gateway policy, observability, autoscaling logic, the write-up) is identical. Only the model servers change.
+
+| Box in the architecture | GPU edition | No-GPU edition |
+|---|---|---|
+| Cluster | k3s on a GPU VM | kind or k3d on your laptop, with fake `nvidia.com/gpu` capacity (module 13's no-GPU box) so manifests keep their GPU requests and tolerations |
+| Chat model | vLLM, 8B FP8/AWQ | `llama-server` or Ollama with a 0.5–1.5B GGUF model: real tokens, real latency |
+| "Big model" stand-in | vLLM on a big GPU | [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim): vLLM's API and `vllm:*` metrics with the TTFT and inter-token latency you configure, so it can play a 70B model under load |
+| Embeddings | TEI on GPU | TEI CPU image |
+| Gateway, Prometheus, Grafana, KEDA, k6/locust | unchanged | unchanged |
+| GPU metrics | DCGM exporter | node-exporter, plus the DCGM panels you *would* build, listed in the design doc |
+
+**Be honest in the report.** Label every number as *measured on CPU*, *simulated*, or *borrowed* (from a published benchmark). Then add a short **projection** section: use the VRAM calculator, decode speed estimator and CostCalculator (or published numbers) to estimate what the same design would do on, say, one L4, and say what you'd verify first with real hardware. Being clear about which numbers are measured and which are estimated is a good thing to show in an interview.
+
+<Callout type="tip" title="Optional: buy one real number">
+A single free Kaggle/Colab session or ~1 hour of a rented GPU is enough to run M1 for real and anchor your projections. If you can get just one GPU measurement, make it that one.
+</Callout>
+
+## Target architecture
+
+```text
+                          ┌────────────────────────────────────────────────────┐
+  client / load tester ──▶│ Ingress (TLS)                                      │
+                          └───────────────┬────────────────────────────────────┘
+                                          ▼
+                          ┌────────────────────────────────┐   fallback   ┌─────────────────┐
+                          │ AI gateway (LiteLLM or similar)│ ───────────▶ │ external API    │
+                          │ keys · quotas · routing · logs │              │ (optional)      │
+                          └───────┬───────────────┬────────┘              └─────────────────┘
+                                  │               │
+                      model=chat  ▼               ▼  model=embed / small
+                 ┌──────────────────────┐  ┌──────────────────────┐
+                 │ vLLM Deployment A    │  │ vLLM / TEI Deployment B│
+                 │ 8B FP8/AWQ, 1 GPU    │  │ 0.5B–3B or embeddings  │
+                 │ readiness on /health │  │                        │
+                 └─────────┬────────────┘  └──────────┬─────────────┘
+                           │ weights from              │
+                           ▼                           ▼
+                 ┌──────────────────────────────────────────────┐
+                 │ model cache: PVC / hostPath / object storage │
+                 └──────────────────────────────────────────────┘
+
+  Observability:  vLLM /metrics + DCGM exporter ──▶ Prometheus ──▶ Grafana (+ alerts)
+  Scaling:        KEDA or HPA on queue depth (vllm:num_requests_waiting)
+```
+
+You may change any box. A good design doc explains *why*.
+
+<Project stage="capstone" title="tinyserve is one of your backends">
+
+Your platform serves at least one model with **your own engine**, behind the same gateway, with the same dashboards and the same autoscaling as the production engine. Add a third box to the architecture above:
+
+```text
+                                  │ model=tiny / experimental
+                                  ▼
+                 ┌──────────────────────────────────────┐
+                 │ tinyserve Deployment C               │
+                 │ SmolLM2 / Qwen2.5-0.5B, CPU or 1 GPU │
+                 │ --api-key, limits, --request-timeout │
+                 │ /metrics: tinyserve:* (same panels)  │
+                 └──────────────────────────────────────┘
+```
+
+What this adds to the capstone, and to your portfolio:
+
+- **M1:** benchmark tinyserve and vLLM on the same box with `python -m tinyserve.bench` and put both in the benchmark report.
+- **M3:** route `model=tiny` to tinyserve, with a fallback to vLLM (or Ollama). Kill tinyserve during a load test and show the fallback working.
+- **M4:** one Grafana dashboard with a `vllm` / `tinyserve` prefix variable. Add at least one metric to tinyserve that you missed while debugging.
+- **M5:** KEDA scales tinyserve on `sum(tinyserve:num_requests_waiting)`, and you can explain its scale-out time.
+- **Design doc:** a section titled *"What my engine taught me about the production one."* Three concrete things vLLM does that tinyserve doesn't, what each is worth in your measured numbers, and which you'd build next.
+
+Being able to say "I wrote a paged-KV, continuously-batched engine, put it behind a gateway, and measured it against vLLM" in an interview is worth more than any certificate.
+
+</Project>

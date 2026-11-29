@@ -1,0 +1,103 @@
+## From "a model server" to "a platform"
+
+Once more than one team uses your models, raw vLLM endpoints aren't enough. People ask:
+
+- "Can I get my own API key, and can you tell me what my team spent?"
+- "Can we use the self-hosted model by default but fall back to a hosted API when it's down?"
+- "Why did one batch job make chat slow for everyone?"
+- "We need embeddings and vector search for RAG. Do you run that too?"
+
+The answer is a thin layer of platform services in front of the models. The center of it is an **AI gateway**.
+
+```text
+apps ──► AI gateway ──► router ──► model servers (vLLM / SGLang / TEI)
+          │  auth, keys, quotas, budgets          │
+          │  rate limits (tokens!), fallbacks     └── hosted APIs (fallback)
+          │  logging, caching, guardrails
+          └──► metrics / traces / spend
+```
+
+## What a gateway does
+
+| Feature | Why you want it |
+|---|---|
+| **One OpenAI-compatible API** | Apps don't care whether a model is vLLM, Ollama or a hosted provider. Swap backends without code changes. |
+| **Virtual keys per team/app** | Revoke one key without breaking everyone. Attribute usage and cost. |
+| **Quotas and budgets** | Requests/min **and tokens/min**, plus $ budgets per key. |
+| **Fallbacks and retries** | Self-hosted model overloaded or down → retry on another replica or route to a hosted API. |
+| **Load balancing** | Spread across replicas, regions, or providers. |
+| **Logging and spend tracking** | Who called what, how many tokens, how long it took. |
+| **Caching and guardrails** | Optional: exact/semantic response cache, PII redaction, content filters. |
+
+Options: **LiteLLM Proxy** (open source, Python, very broad provider support, easiest to start), **Envoy AI Gateway** (Envoy-based, Kubernetes Gateway API), **Kong AI Gateway**, **Portkey**, plus the Kubernetes-native **Gateway API Inference Extension** for smart routing to self-hosted pods. Cloud providers have managed equivalents.
+
+## Rate limiting by tokens, not requests
+
+A request limit treats "hi" and "summarize this 100-page PDF" the same. LLM cost scales with **tokens**, so limit tokens per minute (TPM) as well as requests per minute (RPM). The classic algorithm is a **token bucket**: a bucket holds up to `capacity` tokens and refills at `rate` per second; each request spends its token count or gets rejected (HTTP 429).
+
+The wrinkle: you don't know the output length in advance. Gateways usually reserve an estimate (prompt tokens + `max_tokens`) and settle up when the response finishes.
+
+<PyRunner
+  title="Token-bucket rate limiter for LLM traffic"
+  code={`
+import random
+random.seed(3)
+
+class TokenBucket:
+    def __init__(self, rate_per_s, capacity):
+        self.rate = rate_per_s
+        self.capacity = capacity
+        self.tokens = capacity
+        self.t = 0.0
+
+    def allow(self, now, cost):
+        # refill based on elapsed time
+        self.tokens = min(self.capacity, self.tokens + (now - self.t) * self.rate)
+        self.t = now
+        if self.tokens >= cost:
+            self.tokens -= cost
+            return True
+        return False
+
+# Team limit: 20,000 tokens per minute, burst up to 8,000
+bucket = TokenBucket(rate_per_s=20000 / 60, capacity=8000)
+
+accepted = rejected = 0
+tokens_served = 0
+t = 0.0
+for i in range(300):
+    t += random.expovariate(0.3)              # ~1 request every 3 seconds
+    prompt = random.choice([50, 200, 800, 3000])
+    max_tokens = 512
+    cost = prompt + max_tokens                # reserve worst case up front
+    if bucket.allow(t, cost):
+        accepted += 1
+        actual_out = random.randint(20, max_tokens)
+        bucket.tokens += max_tokens - actual_out   # refund unused reservation
+        tokens_served += prompt + actual_out
+    else:
+        rejected += 1
+
+print(f"simulated {t:.0f} s: accepted={accepted} rejected={rejected}")
+print(f"tokens/min served: {tokens_served / t * 60:,.0f}")
+# Try: remove the refund line. How many more requests get rejected?
+# Try: a client that always sends max_tokens=4096 "just in case". What does it do to its own quota?
+`}
+/>
+
+## Routing: round-robin is not enough
+
+A Kubernetes Service sprays requests round-robin. For LLM servers that's wasteful in two ways:
+
+1. **Load isn't uniform.** One replica may be prefilling a 30k-token prompt while another is idle. Better: route to the replica with the shortest queue or lowest KV cache usage (from its metrics).
+2. **Prefix caches are per-replica.** If turn 5 of a conversation lands on a different replica than turns 1–4, the cached prefix is lost and the whole history is prefilled again. **Prefix-aware** (or KV-aware) routing sends requests sharing a prefix to the same replica, while still balancing load.
+
+Projects doing this: the **Gateway API Inference Extension** (endpoint picker using model server metrics), **llm-d**, the **vLLM production-stack router**, the **SGLang router**, and NVIDIA **Dynamo**. Some also do **disaggregated serving**: separate pools for prefill (compute-bound) and decode (memory-bound), shipping KV cache between them.
+
+There's also **model routing**: send easy requests to a small cheap model and hard ones to a big model, often decided by a small classifier or simple rules (prompt length, task type, user tier).
+
+## Caching responses
+
+- **Exact-match cache**: hash of (model, messages, parameters) → response. Safe, useful for repeated identical calls (tests, evals, popular FAQ queries), low hit rate for chat.
+- **Semantic cache**: embed the question, return a cached answer if a previous one is "close enough". High hit rate, but it can return a confidently wrong answer to a subtly different question ("refund policy for EU" vs "for US"). Use only where that risk is acceptable, and scope it per tenant.
+- **Prefix/KV cache** in the engine (module 06) is the one you almost always want; it's invisible to users and never changes answers.

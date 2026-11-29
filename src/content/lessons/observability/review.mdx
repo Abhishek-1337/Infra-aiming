@@ -1,0 +1,57 @@
+<Notebook id="observability-notes" prompt="Your knee (users or req/s), p95 TTFT/ITL before and after it, which metric moved first, your SLO and alert thresholds:" />
+
+<Curiosity>
+
+- Leave the server idle and look at `DCGM_FI_DEV_FB_USED`. Then send one request and look at `DCGM_FI_DEV_GPU_UTIL`. Which of these numbers would mislead a manager? How would you explain it?
+- Send one request with a 6,000-token prompt while 20 users are chatting. What happens to everyone else's ITL? Does chunked prefill (module 06) show up in the metrics?
+- Can you detect a "runaway" generation (a model repeating itself until `max_tokens`) from metrics alone? Which metric would move?
+- What should a health check actually check? `/health` returns OK while the GPU is wedged on some failure modes. Design a synthetic probe that sends a tiny real request and checks the answer.
+
+</Curiosity>
+
+<Quiz
+  id="observability"
+  questions={[
+    {
+      q: "Which signal is the best early warning that an LLM server is saturated?",
+      options: ["GPU memory used", "vllm:num_requests_waiting (queue depth) rising", "CPU utilization", "Disk I/O"],
+      answer: 1,
+      explain: "GPU memory is pre-allocated and CPU stays low. Requests waiting in the queue directly predict TTFT growth."
+    },
+    {
+      q: "DCGM_FI_DEV_GPU_UTIL shows 100% at batch size 1. What does that mean?",
+      options: ["The GPU is fully used and you need more GPUs", "A kernel was running most of the time, but most of the GPU's compute may be idle", "The GPU is overheating", "The metric is broken"],
+      answer: 1,
+      explain: "It measures time with any kernel active, not how much of the chip is busy. Use SM activity, batch size and tokens/s."
+    },
+    {
+      q: "Why is an SLO on total request latency a poor choice for chat?",
+      options: ["It's hard to measure", "It's dominated by output length, which depends on the model's answer, not your infra", "Prometheus can't store it", "It's always under 1 s"],
+      answer: 1,
+      explain: "Use TTFT and inter-token latency, which reflect infra health regardless of answer length."
+    },
+    {
+      q: "Your histogram buckets for TTFT are 0.1, 0.5, 1, 5, 10 seconds. What's the risk?",
+      options: ["None", "p95/p99 values get interpolated across huge buckets and can be badly wrong", "Prometheus will reject them", "It doubles storage costs"],
+      answer: 1,
+      explain: "histogram_quantile interpolates within a bucket. Put more buckets near your SLO threshold."
+    },
+    {
+      q: "In a load ramp, throughput keeps rising slightly past the knee. What do users see?",
+      options: ["Faster responses", "Rapidly growing TTFT because requests are queueing", "No change", "Shorter answers"],
+      answer: 1,
+      explain: "Throughput hides queueing. That's why you alert on latency and queue depth."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "vLLM: Production metrics", url: "https://docs.vllm.ai/en/latest/usage/metrics.html", type: "docs", note: "The full list of exported metrics for your version." },
+    { title: "NVIDIA DCGM exporter", url: "https://github.com/NVIDIA/dcgm-exporter", type: "repo", note: "GPU metrics for Prometheus, with default counters CSV." },
+    { title: "Prometheus: Histograms and summaries", url: "https://prometheus.io/docs/practices/histograms/", type: "docs", note: "How bucket choice affects quantile accuracy." },
+    { title: "Google SRE Workbook: Alerting on SLOs", url: "https://sre.google/workbook/alerting-on-slos/", type: "book", note: "Burn-rate alerting, the gold standard for SLO alerts." },
+    { title: "OpenTelemetry semantic conventions for GenAI", url: "https://opentelemetry.io/docs/specs/semconv/gen-ai/", type: "docs", note: "Standard attribute names for LLM spans and metrics." },
+    { title: "Locust documentation", url: "https://docs.locust.io/", type: "docs", note: "Python load testing; easy to adapt for streaming." }
+  ]}
+/>

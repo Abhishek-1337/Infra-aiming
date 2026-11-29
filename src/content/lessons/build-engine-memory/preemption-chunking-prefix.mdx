@@ -1,0 +1,66 @@
+## Preemption: when memory runs out mid-flight
+
+Paging creates a new failure mode. With contiguous reservation a running sequence could never run out of room. Now it can: ten sequences all growing at once may need an eleventh block that doesn't exist.
+
+The scheduler's options:
+
+1. **Refuse to admit** new sequences when the free list is low. That helps, but running sequences still grow.
+2. **Preempt.** Pick a victim, free its blocks, and put it back on the waiting queue. vLLM's default victim is the most recently admitted sequence (it loses the least work, and it's fair to earlier arrivals).
+
+What happens to the victim's KV?
+
+- **Recompute** (vLLM's default, and tinyserve's): throw it away. When the sequence is rescheduled, it re-prefills `prompt + everything generated so far`. Prefill is efficient batched compute, so this is often cheaper than it sounds.
+- **Swap**: copy its blocks to CPU memory and copy them back later. That costs PCIe bandwidth and CPU RAM, and it's complex. vLLM's newer engine dropped it in favour of recompute.
+
+```python
+# scheduler.schedule(), running pass
+while not self.kv.allocate(seq, n):
+    candidates = self.running[i:]                      # never someone already scheduled this step
+    victim = candidates[self.policy.pick_victim(candidates)]   # FCFS: the newest
+    self.running.remove(victim)
+    self.kv.free(victim); victim.num_computed_tokens = 0       # recompute later
+    out.preempted.append(victim)
+    if victim is seq:
+        break                                          # we preempted ourselves: skip this step
+self.waiting[:0] = reversed(out.preempted)             # they go to the FRONT of the queue
+```
+
+Correctness check: with greedy decoding, a preempted and recomputed sequence must produce **exactly** the same tokens. tinyserve's tests force this with 12 blocks of 4 tokens for 6 sequences, and the output still matches Hugging Face token for token.
+
+**M4 CPU, concurrency 16, KV shrunk to 40 blocks (640 slots):** 30 preemptions, throughput down from 326 to 135 tok/s, TTFT p50 up to 5.6 s. In production, a non-zero `vllm:num_preemptions_total` (module 15) is an early warning that you're out of KV memory for your traffic.
+
+## Chunked prefill: protecting the people already talking
+
+A 2,000-token prompt arrives while 15 users are streaming. If its whole prefill runs in one step, that step is long, and **all 15 streams stall** for its duration. Users see a frozen cursor.
+
+Chunked prefill caps the tokens in one step (`--max-num-batched-tokens`). Decodes are scheduled first (1 token each), and the newcomer's prompt fills whatever budget is left, possibly over several steps. tinyserve gets this almost for free: `n = min(remaining, budget)` was already in the scheduler.
+
+**M4 CPU, 512-word prompts, concurrency 8:**
+
+| Budget | TTFT p50 / p95 | ITL p50 / **p95** | Output tok/s |
+|---|---|---|---|
+| 512 tokens | 1,164 / 2,059 ms | 49 / **394 ms** | 86.5 |
+| 32 tokens | 3,842 / 4,526 ms | 51 / **52 ms** | 72.8 |
+
+A small budget removed the 400 ms stalls completely and paid for it in TTFT. Production engines use budgets of 2k–16k tokens on GPUs. It's the same trade-off at a different scale. vLLM's newer engine has chunked prefill on by default.
+
+## Prefix caching: never compute the same prompt twice
+
+Every chat request repeats the system prompt. Every turn of a conversation repeats the history. Every RAG query over the same document repeats the document. Their K/V would be identical, so why recompute it?
+
+Make **full blocks content-addressable**. A block's identity is the hash of its tokens *and everything before them*, because K/V depends on the whole prefix:
+
+```python
+def block_hash(prev_hash, tokens):          # chain: block i's hash covers blocks 0..i
+    return hash((prev_hash, tuple(tokens)))
+```
+
+- **After a step** (`cache_full_blocks`): every block that just became full gets a hash, registered as `cached[hash] = block_id`.
+- **Before a new sequence's first prefill** (`match_prefix`): walk its prompt block by block and look up each hash. On a hit, reuse the block (`ref_count += 1`) and skip those tokens (`num_computed_tokens += block_size`). Always leave at least one token to compute, so the step still produces logits.
+- **When the last user frees a block**, it goes back on the free list *but keeps its hash*. A later request can revive it. Only when the allocator actually needs the memory does it evict, and the least recently freed block goes first (LRU).
+
+**M4 CPU, every prompt = the same 600 words + 32 unique words, concurrency 4:** TTFT p50 went from 813 ms to **103 ms**, and request throughput from 2.1 to **5.9 req/s**. The cache-aware router in module 10 is built on the same idea.
+
+<Callout type="warn" title="Prefix caching is a side channel">
+If tenant A's prompt is cached, tenant B gets a faster TTFT when they send the same prefix. With careful timing, B can probe what A has been sending. Module 18 covers isolating caches per tenant (vLLM supports a per-request cache salt for exactly this).
+</Callout>

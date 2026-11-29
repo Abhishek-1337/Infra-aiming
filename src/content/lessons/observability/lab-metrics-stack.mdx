@@ -1,0 +1,111 @@
+<Lab id="observability-stack" title="Metrics stack: vLLM + Prometheus + Grafana (+ DCGM)" level="intermediate" time="60–90 min" env="GPU VM with Docker + NVIDIA Container Toolkit. CPU path: llama.cpp llama-server with --metrics instead of vLLM, skip DCGM">
+
+<NoGpu title="Same stack on a laptop: llama-server or a vLLM simulator, node-exporter instead of DCGM">
+
+Replace the `vllm` and `dcgm-exporter` services and keep Prometheus and Grafana as they are. Pick **one** model server:
+
+```yaml
+  # Option 1: a real model on CPU. Its metrics use llama.cpp names (llamacpp:*)
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-hf", "Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M", "--host", "0.0.0.0", "--port", "8000", "--metrics", "-np", "4"]
+    ports: ["8000:8000"]
+
+  # Option 2: llm-d-inference-sim fakes vLLM's API *and* its vllm:* metrics,
+  # so the vLLM PromQL and dashboards below work unchanged.
+  # See github.com/llm-d/llm-d-inference-sim for the current image and flags (model name, TTFT, inter-token latency).
+
+  node-exporter:            # host CPU/memory metrics in place of DCGM
+    image: prom/node-exporter:latest
+    ports: ["9100:9100"]
+```
+
+In `prometheus.yml`, point the first job at `llm:8000` and replace the `dcgm` job with `node-exporter:9100`.
+
+- **With llama-server**, run `curl -s localhost:8000/metrics` and map each panel to its llama.cpp equivalent: requests processing/deferred ≈ running/waiting, KV cache usage ratio ≈ KV usage. It's good practice in reading an unfamiliar exporter. Names vary by version, so grep for them.
+- **For the GPU row**, graph CPU utilization and memory from node-exporter, then read the [DCGM field list](https://docs.nvidia.com/datacenter/dcgm/latest/dcgm-api/dcgm-api-field-ids.html) and write down which DCGM metric you'd put in each panel on a real GPU.
+
+What you lose: real GPU utilization, power and memory signals. The point of the lab, a dashboard that goes from user experience to engine to hardware, still holds.
+
+</NoGpu>
+
+
+<Step n={1} title="Compose file">
+
+Save as `docker-compose.yml`:
+
+```yaml
+services:
+  vllm:
+    image: vllm/vllm-openai:v0.11.0
+    command: ["--model", "Qwen/Qwen2.5-1.5B-Instruct", "--max-model-len", "4096"]
+    ports: ["8000:8000"]
+    ipc: host
+    volumes: ["~/.cache/huggingface:/root/.cache/huggingface"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+
+  dcgm-exporter:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:latest   # pin a tag from NGC in real use
+    cap_add: [SYS_ADMIN]
+    ports: ["9400:9400"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml"]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:latest
+    ports: ["3000:3000"]
+```
+
+And `prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: vllm
+    static_configs: [{ targets: ["vllm:8000"] }]
+  - job_name: dcgm
+    static_configs: [{ targets: ["dcgm-exporter:9400"] }]
+```
+
+</Step>
+
+<Step n={2} title="Bring it up and verify scraping">
+
+```bash
+docker compose up -d
+curl -s localhost:8000/metrics | grep -E "^vllm:(num_requests|time_to_first)" | head
+curl -s localhost:9400/metrics | grep DCGM_FI_DEV_GPU_UTIL
+```
+
+Open Prometheus at `localhost:9090` → Status → Targets: both should be UP.
+
+</Step>
+
+<Step n={3} title="Build a dashboard">
+
+In Grafana (`localhost:3000`, admin/admin), add Prometheus (`http://prometheus:9090`) as a data source and create panels for: p50/p95 TTFT, p95 ITL, running vs waiting requests, KV cache usage, output tokens/s, GPU SM activity or utilization, GPU memory, and power. The vLLM repo also ships an example Grafana dashboard JSON under its examples directory that you can import and compare.
+
+</Step>
+
+<Hint>
+If the `vllm` target is DOWN, Prometheus can't resolve the service name: make sure all services are in the same compose file (same network) and that vLLM has finished loading (`docker compose logs -f vllm`). `DCGM_FI_PROF_*` metrics may be missing on consumer GPUs and some cloud VMs; the `DCGM_FI_DEV_*` ones work almost everywhere.
+</Hint>
+
+<Solution>
+
+A minimal useful dashboard has one row per layer: **User** (TTFT p50/p95, ITL p95, error rate), **Engine** (running, waiting, KV usage, preemptions/min, prefix cache hit rate), **GPU** (SM active or GPU util, memory used, power, temperature), **Efficiency** (output tok/s, tok/s per GPU). When idle, note that GPU memory is already ~90% used: that's vLLM's pre-allocated KV cache, not a leak.
+
+</Solution>
+
+</Lab>

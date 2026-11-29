@@ -1,0 +1,88 @@
+## Expert parallelism for MoE models
+
+In a mixture-of-experts layer, a small router picks the top-k experts (say 8 of 256) for each token. With **expert parallelism (EP)**, experts are spread across GPUs, and every MoE layer does two **all-to-all** exchanges:
+
+1. **Dispatch:** send each token's hidden state to the GPUs holding its chosen experts.
+2. **Combine:** send the expert outputs back and sum them, weighted by the router's scores.
+
+That's latency-sensitive, uneven (popular experts get more tokens) traffic, on every layer, for every token. DeepSeek's serving setup made **wide EP** famous: dozens of GPUs, each holding few experts, so each expert sees a big batch, plus specialized all-to-all kernels (the open-source DeepEP library) that overlap communication with compute. vLLM and SGLang support EP (in vLLM, `--enable-expert-parallel`, usually combined with data parallel attention; check your version's docs).
+
+Rules of thumb:
+
+- **EP inside a node** (NVLink) is the easy win. EP **across nodes** needs RDMA and careful kernels.
+- **Load balance matters.** "Hot" experts get replicated (vLLM calls it EPLB, expert-parallel load balancing).
+- Attention layers in MoE models are often run **data parallel** while MoE layers are expert-parallel, so the two parts of each layer use different parallelism.
+
+<Lab id="distributed-netem-tp" title="Two-container tensor parallelism with a bad network on purpose" level="advanced" time="60 min" env="Docker (Linux host or Docker Desktop), CPU is fine">
+
+<NoGpu title="This lab is CPU-only by design">
+
+Each container is a "node" and gloo is the "NCCL". `tc netem` lets you dial in latency and bandwidth limits so you can feel what a slow cross-node link does to tensor parallelism.
+
+</NoGpu>
+
+<Step n={1} title="Build an image and a network">
+
+```bash
+# Dockerfile next to your tinyserve checkout
+cat > Dockerfile <<'DOCKER'
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 iperf3 && rm -rf /var/lib/apt/lists/*
+COPY tinyserve /app/tinyserve
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+ && pip install --no-cache-dir -e /app/tinyserve
+WORKDIR /app/tinyserve
+DOCKER
+printf 'tinyserve/.venv\n**/__pycache__\n' > .dockerignore   # don't copy your local venv into the image
+docker build -t tinyserve-cpu .
+docker network create tsnet
+```
+
+</Step>
+
+<Step n={2} title="Three nodes, TP=3 across them">
+
+SmolLM2-135M needs a TP size that divides 3, so use 3 containers with one process each. `--cap-add NET_ADMIN` allows `tc` inside the container:
+
+```bash
+for i in 0 1 2; do
+  docker run -d --rm --name node$i --hostname node$i --network tsnet --cap-add NET_ADMIN \
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface tinyserve-cpu sleep infinity
+done
+for i in 0 1 2; do
+  docker exec -d node$i bash -c "GLOO_SOCKET_IFNAME=eth0 torchrun --nnodes 3 --node-rank $i --nproc-per-node 1 \
+    --master-addr node0 --master-port 29500 -m tinyserve.tp --device cpu --threads 2 --batch 4 \
+    --max-tokens 32 --json /tmp/tp.json > /tmp/tp.log 2>&1"
+done
+sleep 60; docker exec node0 cat /tmp/tp.log | tail -15
+```
+
+</Step>
+
+<Step n={3} title="Add latency, then limit bandwidth">
+
+```bash
+for i in 0 1 2; do docker exec node$i tc qdisc add dev eth0 root netem delay 1ms; done
+# rerun step 2's torchrun loop, compare tokens_per_s and allreduce_share
+for i in 0 1 2; do docker exec node$i tc qdisc change dev eth0 root netem delay 1ms rate 100mbit; done
+# rerun again
+docker exec node1 bash -c "iperf3 -s -D"; docker exec node0 iperf3 -c node1 -t 5   # confirm the limit
+```
+
+Remove the shaping with `tc qdisc del dev eth0 root`.
+
+</Step>
+
+<Hint>
+
+If `tc` fails with "Specified qdisc not found", your Docker kernel lacks `sch_netem` (some Docker Desktop versions). Use a Linux VM, or emulate the network in the disaggregation lab with the proxy's `--emulate-*` flags instead. If torchrun hangs, check that all three containers resolve `node0` and that `GLOO_SOCKET_IFNAME` names the right interface (`ip addr` inside the container).
+
+</Hint>
+
+<Solution>
+
+Predict before running: decoding 32 tokens does 2 × 30 × 32 ≈ 1,900 all-reduces per rank, plus the prefill ones. A ring all-reduce over 3 nodes takes 2 × (3 − 1) = 4 network hops, so **+1 ms of latency per hop adds roughly 4 ms per all-reduce** (more if round trips are needed). That's about 1,900 × 4 ms ≈ 8 s of extra time, and tokens/s collapses. Bandwidth limits barely matter here (each message is a few KB), until you raise `--batch` a lot. That's the module 11 lesson again, at a bigger scale: **TP is latency-bound**, which is why it stays on NVLink and why cross-node splits use PP, EP or disaggregation instead.
+
+</Solution>
+
+</Lab>

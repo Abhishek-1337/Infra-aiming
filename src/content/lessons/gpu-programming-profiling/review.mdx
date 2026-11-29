@@ -1,0 +1,59 @@
+<Curiosity>
+
+- Time `torch.compile(engine.model, mode="reduce-overhead")` instead of your own graph runner. How long does compilation take? Does it handle the changing context length, or does it recompile? (Look for recompilation warnings.)
+- Our graph runner pads context length to a multiple of 256, so attention reads up to 255 padding slots per sequence. At what context length does that waste stop mattering? Can you measure it?
+- Write a Triton kernel that fuses the **residual add with the next RMSNorm** (`h = h + attn_out; x = rmsnorm(h)`). Most engines do. How many launches per layer does it save?
+- Run `ncu --set full` on your RMSNorm kernel at T=1 and at T=4096. What does Nsight Compute say the bottleneck is in each case?
+- `prepare` builds `AttnMeta` on the CPU every step. What would it take to build it on the GPU, or to update it incrementally?
+
+</Curiosity>
+
+<Notebook id="gpu-programming-profiling-notes" prompt="Your vector_add GB/s, matmul GFLOP/s table, tinyserve step breakdown (eager vs fused vs graphs) and your explanation of the gap to the roofline:" />
+
+<Quiz
+  id="gpu-programming-profiling"
+  questions={[
+    {
+      q: "Two naive matmul kernels do identical arithmetic, but one maps threadIdx.x to columns of C and the other to rows. Why can one be several times faster?",
+      options: ["Columns are cached and rows aren't", "Neighbouring threads in a warp read neighbouring addresses (coalesced), so each warp needs far fewer memory transactions", "The faster one uses tensor cores", "Row-major matrices can't be read by GPUs"],
+      answer: 1,
+      explain: "Memory requests are issued per warp. 32 contiguous floats = 4 sectors; 32 strided floats = 32 sectors."
+    },
+    {
+      q: "Why does fusing RMSNorm into one kernel help, even though it does the same FLOPs?",
+      options: ["Triton is a faster language", "RMSNorm is memory-bound: fusion keeps intermediates in registers, cutting HBM traffic from ~10 passes to 2 and launches from ~6 to 1", "It enables tensor cores", "It reduces numerical error"],
+      answer: 1,
+      explain: "For memory-bound ops, bytes moved and launches are the cost. FLOPs are almost free."
+    },
+    {
+      q: "tinyserve decodes SmolLM2-135M at batch 1 in ~12 ms on an M4 whose memory floor is ~2–4.5 ms, and batch 8 costs barely more per step. What does that point to?",
+      options: ["Memory-bandwidth bound", "Compute bound", "Per-op overhead (Python, dispatch, kernel launches) dominates the step", "The KV cache is too small"],
+      answer: 2,
+      explain: "If the step were bandwidth-bound it would sit near the floor; if overhead-bound, adding work per op (batching) is almost free. That's what we see."
+    },
+    {
+      q: "Which is NOT a requirement for replaying a CUDA graph?",
+      options: ["Inputs in the same memory addresses (static buffers)", "The same tensor shapes", "The same kernel sequence", "The same input values"],
+      answer: 3,
+      explain: "You copy new values into the static buffers before each replay. Addresses, shapes and kernels must match the recording."
+    },
+    {
+      q: "On an Nsight Systems timeline you see thousands of 3-microsecond kernels separated by 8-microsecond gaps. Best next step?",
+      options: ["Buy a GPU with more HBM bandwidth", "Reduce launches and CPU work per step: fuse ops, use CUDA graphs or torch.compile", "Increase the KV cache block size", "Switch from FP16 to FP32"],
+      answer: 1,
+      explain: "The GPU is idle most of the time waiting on the CPU. Faster hardware wouldn't change the gaps."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "CUDA C++ Programming Guide (NVIDIA)", url: "https://docs.nvidia.com/cuda/cuda-c-programming-guide/", type: "docs", note: "The programming model, memory hierarchy and performance guidelines. Read the 'Performance Guidelines' chapter after this module." },
+    { title: "How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance (Simon Boehm)", url: "https://siboehm.com/articles/22/CUDA-MMM", type: "blog", note: "Takes the three kernels from this lab ten steps further, with Nsight Compute evidence at each step." },
+    { title: "Triton tutorials", url: "https://triton-lang.org/main/getting-started/tutorials/index.html", type: "docs", note: "Vector add, fused softmax, layer norm, matmul. Do the fused softmax one next." },
+    { title: "Making Deep Learning Go Brrrr From First Principles (Horace He)", url: "https://horace.io/brrr_intro.html", type: "blog", note: "Compute-bound vs memory-bound vs overhead-bound, the mental model behind this whole module." },
+    { title: "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness", url: "https://arxiv.org/abs/2205.14135", type: "paper", note: "Fusion and tiling applied to attention. The most influential kernel of the LLM era." },
+    { title: "Nsight Systems documentation", url: "https://docs.nvidia.com/nsight-systems/UserGuide/index.html", type: "docs", note: "CLI flags, NVTX, reading the timeline." },
+    { title: "GPU MODE lectures", url: "https://github.com/gpu-mode/lectures", type: "repo", note: "Community lectures on CUDA, Triton, profiling and more, with code." }
+  ]}
+/>

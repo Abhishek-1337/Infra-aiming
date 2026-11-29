@@ -1,0 +1,137 @@
+<Lab id="first-self-hosted-llm-vllm" title="Cloud: serve a 7B model with vLLM" level="intermediate" time="60–90 min" env="rented GPU with ≥24 GB (L4, A10G, 4090, A100) · ~$1">
+
+<NoGpu title="Run real vLLM on a free T4, or keep going with llama-server">
+
+**Option 1: vLLM on Colab/Kaggle (free T4, no Docker).** In a GPU notebook:
+
+```bash
+!pip install -q vllm
+!nohup vllm serve Qwen/Qwen2.5-1.5B-Instruct --dtype half --max-model-len 4096 \
+    --gpu-memory-utilization 0.85 --api-key test > vllm.log 2>&1 &
+!sleep 90; tail -n 20 vllm.log        # wait for "Application startup complete"
+!curl -s localhost:8000/v1/models -H "Authorization: Bearer test"
+```
+
+Steps 3–5 then work as written from notebook cells: use `max_tokens` and model `Qwen/Qwen2.5-1.5B-Instruct`, and in the Python cell call `await main(n)` directly instead of `asyncio.run` (notebooks already run an event loop). A 7B model doesn't fit a T4 in FP16, so the 1.5B or 3B model is the right size. The logs, KV-block math, concurrency curve and `/metrics` are all the real thing.
+
+**Option 2: no GPU at all.** Keep your `llama-server` from the previous lab and do steps 3–5 against `http://localhost:8080/v1`. Start it with several slots, e.g. `llama-server -hf Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M -c 8192 -np 4 --metrics` (check `llama-server --help` for your build), and read `/metrics`. You'll still see total throughput rise and per-request speed fall as concurrency grows, just at smaller numbers.
+
+**Option 3: real vLLM on CPU.** vLLM has a CPU backend (x86 with AVX-512 works best, Apple Silicon is experimental). It needs a CPU-specific build or image, so see *Installation → CPU* in the vLLM docs. It's slow, but the flags, startup logs and `/metrics` are identical.
+
+</NoGpu>
+
+<Step n={1} title="Start a GPU instance">
+
+Pick a template with CUDA drivers and Docker (most providers have "PyTorch" or "CUDA" images). Check `nvidia-smi` and `df -h` (you need ~20 GB of free disk).
+
+</Step>
+
+<Step n={2} title="Run vLLM in Docker">
+
+```bash
+export VLLM_API_KEY=$(openssl rand -hex 16); echo $VLLM_API_KEY
+docker run -d --name vllm --gpus all --ipc=host -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  vllm/vllm-openai:latest \
+  --model Qwen/Qwen2.5-7B-Instruct \
+  --max-model-len 8192 --gpu-memory-utilization 0.90 \
+  --api-key $VLLM_API_KEY
+docker logs -f vllm
+```
+
+Wait for `Application startup complete`. While waiting, read the logs: find the model load time, the memory profiling line, the number of KV cache blocks / tokens, and the max concurrency.
+
+</Step>
+
+<Step n={3} title="Call it">
+
+```bash
+curl http://localhost:8000/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
+curl http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $VLLM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model": "Qwen/Qwen2.5-7B-Instruct", "max_tokens": 200,
+       "messages": [{"role": "user", "content": "Write a haiku about HBM."}]}'
+```
+
+The response includes `usage` with prompt and completion token counts.
+
+</Step>
+
+<Step n={4} title="Hit it with concurrency">
+
+```python
+# uv pip install openai
+import asyncio, time
+from openai import AsyncOpenAI
+c = AsyncOpenAI(base_url="http://localhost:8000/v1", api_key="YOUR_KEY")
+
+async def one():
+    r = await c.chat.completions.create(model="Qwen/Qwen2.5-7B-Instruct", max_tokens=256,
+        messages=[{"role": "user", "content": "Tell me a long story about a GPU."}])
+    return r.usage.completion_tokens
+
+async def main(n):
+    t = time.time(); toks = sum(await asyncio.gather(*[one() for _ in range(n)]))
+    dt = time.time() - t
+    print(f"{n:3} concurrent: {toks/dt:7.0f} total tok/s, {toks/n/dt:5.1f} tok/s per request")
+
+for n in [1, 4, 16, 64]:
+    asyncio.run(main(n))
+```
+
+</Step>
+
+<Step n={5} title="Look at the metrics endpoint">
+
+```bash
+curl -s localhost:8000/metrics | grep -E "^vllm:(num_requests|gpu_cache_usage|kv_cache_usage)"
+```
+
+Run it while the load script runs. You'll scrape these with Prometheus in module 15.
+
+</Step>
+
+<Hint>
+If the container exits with an out-of-memory or "max_model_len too large" error, lower `--max-model-len`. On a 16 GB T4 a 7B BF16 model won't fit: use `Qwen/Qwen2.5-3B-Instruct` or `Qwen/Qwen2.5-1.5B-Instruct` instead, add `--dtype half` (T4 lacks BF16), and expect a smaller KV budget. Remember: don't expose port 8000 to the internet without the API key, and use an SSH tunnel (`ssh -L 8000:localhost:8000 host`) to reach it from your laptop.
+</Hint>
+
+<Solution>
+
+Typical observations on a 24 GB GPU with a 7B BF16 model: ~15 GB weights, a few GB of KV cache (vLLM logs how many tokens fit, e.g. on the order of 50–100k), and a max concurrency at 8k context in the single or low double digits. Under load, per-request speed falls slowly while total throughput rises steeply from 1 to 16 to 64 concurrent requests, until KV cache usage hits ~100% and requests start queueing (`num_requests_waiting` > 0). That's continuous batching at work; module 06 explains it in depth.
+
+</Solution>
+
+</Lab>
+
+<Callout type="danger" title="Stop the instance">
+When you're done: `docker stop vllm`, then **stop or terminate the instance** in the provider's console. Keep your measurements in the notebook below.
+</Callout>
+
+<Project stage="module 04 · preview" title="One API, four engines">
+
+Every server in this module speaks the same OpenAI-compatible API. That's why you can swap engines without touching clients. Prove it, and meet tinyserve, the engine you'll build in [module 07](/learn/build-engine-core). Start it from the reference implementation (`tinyserve/` in this guide's repo, setup in [module 03](/learn/how-llm-inference-works)):
+
+```bash
+python -m tinyserve.server --model HuggingFaceTB/SmolLM2-135M-Instruct --port 8001
+```
+
+Now send the **same** request to every engine you have running, changing only the base URL and the model name:
+
+```bash
+ask() {  # usage: ask BASE_URL MODEL
+  curl -s "$1/chat/completions" -H 'Content-Type: application/json' -d "{
+    \"model\": \"$2\", \"max_tokens\": 40, \"temperature\": 0,
+    \"messages\": [{\"role\": \"user\", \"content\": \"What is a KV cache? One sentence.\"}]}" \
+  | python -m json.tool
+}
+ask http://localhost:8001/v1  HuggingFaceTB/SmolLM2-135M-Instruct   # tinyserve
+ask http://localhost:11434/v1 llama3.2:1b                          # Ollama
+ask http://localhost:8080/v1  any                                  # llama-server
+ask http://localhost:8000/v1  Qwen/Qwen2.5-1.5B-Instruct           # vLLM (cloud box, or via an SSH tunnel)
+```
+
+Compare the responses field by field: `id`, `usage`, `finish_reason`. Then add `"stream": true` and use `curl -N` to watch the server-sent events arrive one chunk at a time. Every engine ends the stream with `data: [DONE]`.
+
+**Question to keep:** the API is identical, so what *isn't*? Write down tokens/s and time to first token for each. By module 08 you'll be able to explain the differences from the inside.
+
+</Project>

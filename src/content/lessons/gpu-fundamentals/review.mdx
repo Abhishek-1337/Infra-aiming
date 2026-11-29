@@ -1,0 +1,57 @@
+<Notebook id="gpu-fundamentals-notes" prompt="Achieved TFLOP/s (by size and dtype), achieved GB/s, and your decode-speed prediction:" />
+
+<Curiosity>
+
+- `nvidia-smi -q -d CLOCK` shows current and max clocks. Run the matmul benchmark for 2 minutes. Do clocks drop as the GPU heats up? That's thermal or power throttling, and it's real in production.
+- Why are the matrix sizes in LLMs almost always multiples of 64 or 128? Benchmark n = 4096 vs n = 4095.
+- Consumer GPUs (4090) have huge TFLOPs but are rarely used in datacenters. Look up why: think about memory size, NVLink, ECC, licensing, and power density.
+- What's the ridge point of an Apple M-series chip? What does that predict about where Macs are good and where they're slow (prompt processing vs generation)?
+
+</Curiosity>
+
+<Quiz
+  id="gpu-fundamentals"
+  questions={[
+    {
+      q: "Single-user LLM token generation (batch 1) is usually limited by…",
+      options: ["Tensor core TFLOPs", "HBM memory bandwidth", "PCIe bandwidth", "CPU speed"],
+      answer: 1,
+      explain: "Each token reads every weight once for ~1 FLOP per byte, far below the ridge point."
+    },
+    {
+      q: "An H100 has ~1.6× the bandwidth and ~3× the BF16 TFLOPs of an A100. For batch-1 decode, expect a speedup of roughly…",
+      options: ["3×", "1.6×", "1×", "10×"],
+      answer: 1,
+      explain: "Memory-bound work scales with bandwidth, not FLOPs."
+    },
+    {
+      q: "Why did BF16 replace FP16 for training?",
+      options: ["It's more precise", "It has the same exponent range as FP32, so it rarely overflows", "It uses fewer bits", "Only NVIDIA supports FP16"],
+      answer: 1,
+      explain: "BF16 trades mantissa bits for FP32's range. Overflow is worse than slight imprecision for training."
+    },
+    {
+      q: "What is the arithmetic intensity of multiplying a d×d BF16 matrix by a batch of 64 vectors (ignoring the vectors' bytes)?",
+      options: ["About 1 FLOP/byte", "About 64 FLOPs/byte", "About d FLOPs/byte", "About 0.5 FLOP/byte"],
+      answer: 1,
+      explain: "Same 2d² bytes of weights, but 64 × 2d² FLOPs: 64 FLOPs/byte."
+    },
+    {
+      q: "A spec sheet says '1,979 TFLOPs BF16 with sparsity'. What number should you use for estimates?",
+      options: ["1,979", "About 989 (dense)", "About 3,958", "About 495"],
+      answer: 1,
+      explain: "'With sparsity' assumes 2:4 structured sparsity, which normal LLMs don't use. Halve it."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Making Deep Learning Go Brrrr From First Principles (Horace He)", url: "https://horace.io/brrr_intro.html", type: "blog", note: "The best short explanation of compute vs memory vs overhead." },
+    { title: "Roofline: an insightful visual performance model (Williams et al.)", url: "https://dl.acm.org/doi/10.1145/1498765.1498785", type: "paper", note: "The original roofline paper." },
+    { title: "NVIDIA H100 product page and datasheet", url: "https://www.nvidia.com/en-us/data-center/h100/", type: "docs", note: "Where the spec numbers come from. Note the dense vs sparse footnotes." },
+    { title: "How to Scale Your Model (Google DeepMind)", url: "https://jax-ml.github.io/scaling-book/", type: "book", note: "Rooflines, sharding and TPUs/GPUs, beautifully explained." },
+    { title: "CUDA C++ Programming Guide", url: "https://docs.nvidia.com/cuda/cuda-c-programming-guide/", type: "docs", note: "When you're ready to read what an SM actually does." },
+    { title: "GPU MODE lectures", url: "https://github.com/gpu-mode/lectures", type: "repo", note: "Community lecture series on GPU programming and performance." }
+  ]}
+/>

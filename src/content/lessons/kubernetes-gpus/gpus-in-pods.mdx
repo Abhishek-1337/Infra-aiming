@@ -1,0 +1,58 @@
+## Why Kubernetes (and when not)
+
+So far you've run `vllm serve` on one machine. That's fine for one model and one team. Things change when you have several models, several teams, GPUs that fail, traffic that rises at 9 am and vanishes at night, and a security team that wants to know what's running where.
+
+Kubernetes gives you: declarative deployments, health checks and restarts, rolling updates, service discovery, autoscaling, quotas and a huge ecosystem. The cost is complexity. If you have one GPU box and one model, a systemd unit or `docker compose` is a perfectly good answer.
+
+<Callout type="tip" title="You can learn most of this without a GPU">
+Everything about Deployments, probes, storage, Services and autoscaling works the same with a small CPU model. The labs give a **CPU path** (kind on your laptop) and a **GPU path** (a cloud node). Do the CPU path first.
+</Callout>
+
+## How a GPU gets into a pod
+
+A pod asking for a GPU looks innocent:
+
+```yaml
+resources:
+  limits:
+    nvidia.com/gpu: 1
+```
+
+Behind that one line is a chain of components, each of which can break:
+
+1. **NVIDIA driver** on the node (kernel module). Same as module 01.
+2. **NVIDIA Container Toolkit** configured as a runtime for containerd, so containers can see `/dev/nvidia*` and the driver libraries.
+3. **Device plugin** (a DaemonSet). It tells the kubelet "this node has 4 `nvidia.com/gpu`", and when a pod is scheduled, tells the runtime which GPU(s) to expose.
+4. **Scheduler** places the pod only on nodes with enough free `nvidia.com/gpu`. GPUs are integers: no `0.5` GPUs (sharing comes later).
+5. **GPU Feature Discovery** labels nodes with GPU model, memory, CUDA version (`nvidia.com/gpu.product=NVIDIA-H100-80GB-HBM3`), so you can target specific hardware.
+6. **DCGM exporter** exposes GPU metrics for Prometheus (module 15).
+
+The **NVIDIA GPU Operator** installs and manages all of these (optionally even the driver) with one Helm chart. Managed clouds (GKE, EKS, AKS) often pre-install the driver and device plugin on GPU node pools; read your provider's docs before installing the operator on top.
+
+```bash
+helm repo add nvidia https://helm.ngc.nvidia.com/nvidia && helm repo update
+helm install --wait gpu-operator nvidia/gpu-operator \
+  -n gpu-operator --create-namespace
+kubectl get pods -n gpu-operator
+kubectl describe node <gpu-node> | grep -A3 "nvidia.com/gpu"
+```
+
+### Steering pods to the right nodes
+
+GPU nodes are expensive, so keep non-GPU pods off them, and make GPU pods land on the right GPU type:
+
+- **Taints and tolerations.** Taint GPU nodes (`nvidia.com/gpu=present:NoSchedule`); only pods with a matching toleration land there. Many managed clouds add this taint automatically.
+- **Node selectors / affinity.** `nodeSelector: { nvidia.com/gpu.product: NVIDIA-L4 }` to pin a model to L4s.
+- **Priority classes.** Let production inference preempt batch jobs.
+
+### Sharing a GPU
+
+A 1B embedding model doesn't need a whole H100. Options:
+
+| Method | Isolation | Notes |
+|---|---|---|
+| **MIG** (Multi-Instance GPU) | Hardware: own memory and compute slices | A100/H100/H200/B200 only. e.g. `nvidia.com/mig-1g.10gb` resources |
+| **Time-slicing** | None: shared memory, interleaved compute | Device plugin advertises N "replicas" per GPU. One OOM can hurt neighbors |
+| **MPS** | Partial: concurrent kernels, memory limits | Better utilization than time-slicing for small workloads |
+
+For LLM servers, a dedicated GPU (or a MIG slice) is the safe default: engines like vLLM pre-allocate most of GPU memory at startup.

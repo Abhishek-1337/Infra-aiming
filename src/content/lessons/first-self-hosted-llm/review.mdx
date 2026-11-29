@@ -1,0 +1,57 @@
+<Notebook id="first-self-hosted-llm-notes" prompt="Startup time, KV cache tokens, max concurrency from logs, and tok/s at 1/4/16/64 concurrent:" />
+
+<Curiosity>
+
+- Restart the vLLM container. How long does startup take the second time (weights cached on disk)? Where does the remaining time go? Try `--enforce-eager` and compare.
+- Send a request with `"max_tokens": 2` and a 6,000-token prompt, then the reverse (short prompt, 2,000 output tokens). Which costs more GPU time? Which would you charge more for?
+- What happens if you set `--max-num-seqs 1` and hit it with 16 concurrent requests? Watch `num_requests_waiting`.
+- Try the same prompt with `temperature: 0` twice. Are the outputs identical? Now try it while other requests are running concurrently. (Batching can change floating-point results. Search "LLM inference nondeterminism".)
+
+</Curiosity>
+
+<Quiz
+  id="first-self-hosted-llm"
+  questions={[
+    {
+      q: "Why can most apps switch from the OpenAI API to your vLLM server with a one-line change?",
+      options: ["vLLM uses OpenAI's weights", "vLLM implements the OpenAI-compatible /v1 API, so only base_url changes", "They use the same GPUs", "It's not possible"],
+      answer: 1,
+      explain: "The OpenAI API shape is the common standard across vLLM, SGLang, llama.cpp, Ollama and gateways."
+    },
+    {
+      q: "vLLM refuses to start: the model's max sequence length is larger than the KV cache can hold. Best fix?",
+      options: ["Increase --max-num-seqs", "Lower --max-model-len (or raise --gpu-memory-utilization)", "Disable the API key", "Switch to FP32"],
+      answer: 1,
+      explain: "vLLM must be able to fit at least one full-length sequence in the KV cache."
+    },
+    {
+      q: "Why prefer safetensors over pickle-based .bin weights?",
+      options: ["Smaller files", "They can't execute arbitrary code on load and can be memory-mapped quickly", "They're quantized", "Only vLLM reads them"],
+      answer: 1,
+      explain: "Pickle can run code when loaded, a real supply-chain risk. Safetensors is just a header and raw bytes."
+    },
+    {
+      q: "Roughly how much VRAM do the weights of a 14B model need in BF16?",
+      options: ["7 GB", "14 GB", "28 GB", "56 GB"],
+      answer: 2,
+      explain: "2 bytes per parameter → ~28 GB, before KV cache and overhead."
+    },
+    {
+      q: "Which tool is the best fit for serving many concurrent users on a datacenter GPU?",
+      options: ["Ollama", "vLLM or SGLang", "A Jupyter notebook running transformers.generate", "llama.cpp on CPU"],
+      answer: 1,
+      explain: "They're built around continuous batching and efficient KV cache management."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "vLLM documentation: quickstart and OpenAI-compatible server", url: "https://docs.vllm.ai/en/latest/", type: "docs", note: "Engine args, Docker deployment, supported models." },
+    { title: "llama.cpp server README", url: "https://github.com/ggml-org/llama.cpp/tree/master/tools/server", type: "repo", note: "All llama-server flags, slots and endpoints." },
+    { title: "Ollama documentation", url: "https://github.com/ollama/ollama/tree/main/docs", type: "docs", note: "Modelfiles, API, GPU support." },
+    { title: "SGLang documentation", url: "https://docs.sglang.ai/", type: "docs", note: "The other major production engine; try it after vLLM." },
+    { title: "Efficient Memory Management for LLM Serving with PagedAttention", url: "https://arxiv.org/abs/2309.06180", type: "paper", note: "The vLLM paper. Read it before module 06." },
+    { title: "safetensors", url: "https://github.com/huggingface/safetensors", type: "repo", note: "The format, and why it's safe and fast." }
+  ]}
+/>

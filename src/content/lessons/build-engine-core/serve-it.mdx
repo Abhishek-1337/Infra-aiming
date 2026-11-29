@@ -1,0 +1,23 @@
+## Step 6: serve it
+
+The engine is synchronous PyTorch. HTTP is asyncio. Never run `step()` on the event loop, or every client stalls for the length of a step. Instead:
+
+```text
+HTTP handler (asyncio)                    engine thread
+  seq = engine.new_sequence(...)  ──inbox (queue.Queue)──▶  add_sequence(seq)
+  q = asyncio.Queue()                                       while has_unfinished: outs = step()
+  async for out in q: yield SSE  ◀── loop.call_soon_threadsafe(q.put_nowait, out) ──
+  client disconnects → inbox.put(("abort", id))  ──▶  abort: free its KV now
+```
+
+The streaming format is the one every OpenAI client expects, which is server-sent events:
+
+```text
+data: {"id":"cmpl-1","object":"text_completion","choices":[{"index":0,"text":" Paris","finish_reason":null}]}
+
+data: {"id":"cmpl-1","object":"text_completion","choices":[{"index":0,"text":".","finish_reason":"length"}]}
+
+data: [DONE]
+```
+
+**Detokenize incrementally.** Decode all output ids so far and emit only the new suffix. Decoding one token at a time breaks multi-byte characters (an emoji can span several tokens). Hold back output that ends in `�`, the half-decoded character marker.

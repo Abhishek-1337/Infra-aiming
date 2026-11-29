@@ -1,0 +1,106 @@
+<Lab id="scheduling-load-balancing-fairness" title="Two tenants, one flooding: FCFS vs fair share" level="intermediate" time="40 min" env="laptop CPU (tinyserve), no GPU needed">
+
+<Step n={1} title="Make the engine scarce">
+
+Start tinyserve with only 4 seats, so a queue forms quickly:
+
+```bash
+python -m tinyserve.server --port 8000 --max-num-seqs 4 --scheduler fcfs
+```
+
+</Step>
+
+<Step n={2} title="Flood from one tenant, trickle from another">
+
+In two terminals. Start the flood first, then the quiet tenant 3 s later:
+
+```bash
+# terminal A: a batch job, 32 requests in flight
+python -m tinyserve.bench --base-url http://127.0.0.1:8000/v1 --tenant flood \
+  --concurrency 32 --num-prompts 96 --input-len 64 --output-len 48 --json flood.json
+
+# terminal B: one interactive user, one request at a time
+python -m tinyserve.bench --base-url http://127.0.0.1:8000/v1 --tenant quiet \
+  --concurrency 1 --num-prompts 6 --input-len 64 --output-len 48 --json quiet.json
+```
+
+Write down the quiet tenant's TTFT p50 and p95, and the flood's throughput.
+
+</Step>
+
+<Step n={3} title="Same thing with --scheduler fair">
+
+Restart the server with `--scheduler fair` and repeat. Predict first: does the flood get slower? By how much?
+
+</Step>
+
+<Hint>
+
+The quiet user still waits for *a seat to free up*. Fair share decides who gets the **next** seat, but it doesn't evict anyone. With 4 seats and 48-token answers, a seat frees roughly every few hundred milliseconds. How would you get the quiet user's TTFT close to zero? (Look at `pick_victim`.)
+
+</Hint>
+
+<Solution>
+
+Measured on an M4 CPU, two runs each (the machine was shared with other work, so look at the pattern):
+
+| Policy | Quiet TTFT p50 | Quiet TTFT p95 | Flood TTFT p50 | Flood output tok/s |
+|---|---|---|---|---|
+| `fcfs`, run 1 | 2,838 ms | 8,012 ms | 7,316 ms | 165 |
+| `fcfs`, run 2 | 1,583 ms | 5,669 ms | 5,507 ms | 236 |
+| `fair`, run 1 | **1,505 ms** | **1,585 ms** | 10,501 ms | 120 |
+| `fair`, run 2 | **839 ms** | **888 ms** | 5,578 ms | 225 |
+
+Under FCFS, the quiet user's requests join the back of the flood's queue, so their p95 is 6–8 s. Under fair share each quiet request takes the next free seat, so its wait is about one seat turnover, every time: p50 and p95 are almost equal. The flood's throughput is about the same in the cleaner run 2 (236 vs 225 tok/s). The quiet user takes only a handful of seats, so it costs the flood almost nothing. Fair share doesn't create capacity, it decides who waits. To get the quiet user's TTFT near zero you'd also need to **preempt** a flood request when a new tenant arrives (costly recompute), or reserve seats per tenant.
+
+</Solution>
+
+</Lab>
+
+<Lab id="scheduling-load-balancing-priority" title="Priority, starvation and aging" level="intermediate" time="30 min" env="laptop CPU (tinyserve)">
+
+<Step n={1} title="A priority client">
+
+`bench.py --priority N` sends one priority for a whole run, but this experiment needs two classes arriving at set times, so write a small client (about 40 lines). It keeps 8 high-priority streams busy for 20 s (`X-Priority: 0`) and sends 4 low-priority requests (`X-Priority: 2`) at t = 1, 1.5, 2 and 2.5 s. It reports each low request's TTFT, which is how long it waited.
+
+```python
+async def call(client, prio):
+    body = {"model": "m", "prompt": random_words(64), "max_tokens": 32, "ignore_eos": True,
+            "temperature": 0, "stream": True}
+    t0 = time.perf_counter()
+    async with client.stream("POST", f"{BASE}/completions", json=body,
+                             headers={"X-Priority": str(prio)}) as r:
+        async for line in r.aiter_lines():
+            if line.startswith("data:"):          # first content chunk = first token
+                return time.perf_counter() - t0
+```
+
+</Step>
+
+<Step n={2} title="Run it against three policies">
+
+```bash
+python -m tinyserve.server --port 8000 --max-num-seqs 4 --scheduler fcfs
+python -m tinyserve.server --port 8000 --max-num-seqs 4 --scheduler priority-noaging
+python -m tinyserve.server --port 8000 --max-num-seqs 4 --scheduler priority   # aging 0.5/s
+```
+
+Predict before each run: how long will the low-priority requests wait?
+
+</Step>
+
+<Solution>
+
+Measured (M4 CPU, 8 high-priority streams for 20 s, `max-num-seqs 4`):
+
+| Policy | Low-priority wait (4 requests) | High-priority TTFT p50 / p95 |
+|---|---|---|
+| `fcfs` | 1.3, 1.5, 2.0, 2.1 s | 1,008 / 2,238 ms |
+| `priority-noaging` | **19.0, 19.5, 20.0, 20.5 s** (starved until the high stream stopped) | 1,073 / 1,299 ms |
+| `priority` (aging 0.5/s) | 5.1, 5.2, 5.4, 5.6 s | 862 / 1,650 ms |
+
+Strict priority gives the important traffic the tightest p95, but low-priority work only runs when there is *no* important work. In production that can mean "never". With aging, the low requests wait about `priority / aging_per_s` = 4 s plus one seat turnover, then go. Try `TINYSERVE_PRIORITY_AGING=0.1` and predict the wait first.
+
+</Solution>
+
+</Lab>

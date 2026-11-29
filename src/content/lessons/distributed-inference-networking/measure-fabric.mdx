@@ -1,0 +1,64 @@
+<Lab id="distributed-measure-fabric" title="Measure a real cluster fabric: iperf3, ib_write_bw, nccl-tests" level="advanced" time="60 min (read-along or ~1 h on 2 rented nodes)">
+
+<NoGpu title="Read along, then run the CPU parts">
+
+Two multi-GPU nodes with InfiniBand or RoCE cost real money for an hour. Read the expected outputs below, run `iperf3` between two containers or two laptops on your Wi-Fi to practise the method, and run the module 11 PyTorch all-reduce script over gloo between them. The skill is **knowing what number to expect and how to tell a fallback from a healthy link**.
+
+</NoGpu>
+
+<Step n={1} title="TCP baseline with iperf3">
+
+```bash
+node-b$ iperf3 -s
+node-a$ iperf3 -c node-b -P 8 -t 10      # 8 parallel streams; one stream rarely fills a fast NIC
+```
+
+A 100 GbE link should give ~90 Gb/s with enough streams. A cloud VM's "up to 25 Gb/s" often means less for a single flow.
+
+</Step>
+
+<Step n={2} title="RDMA bandwidth with perftest">
+
+```bash
+ibv_devices                                   # list RDMA adapters (mlx5_0, ...)
+node-b$ ib_write_bw -d mlx5_0 --report_gbits
+node-a$ ib_write_bw -d mlx5_0 --report_gbits node-b
+```
+
+Healthy NDR shows close to 400 Gb/s per adapter for large messages. Add `--use_cuda=0` (if your perftest build supports it) to test **GPUDirect RDMA** from GPU memory.
+
+</Step>
+
+<Step n={3} title="NCCL across nodes">
+
+```bash
+# build with MPI support, then run 1 process per GPU on 2 nodes x 8 GPUs
+make MPI=1 MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi CUDA_HOME=/usr/local/cuda
+NCCL_DEBUG=INFO mpirun -np 16 -H node-a:8,node-b:8 \
+  -x NCCL_DEBUG -x NCCL_SOCKET_IFNAME=eth0 -x NCCL_IB_HCA=mlx5 \
+  ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
+```
+
+Find the `NET/IB` or `NET/Socket` line, and the `busbw` for the biggest messages.
+
+</Step>
+
+<Hint>
+
+If busbw is in single-digit GB/s and the log says `NET/Socket`, NCCL isn't using RDMA. Check that `nvidia-peermem` is loaded (for GPUDirect), that the RDMA devices are mounted into the container (`--device=/dev/infiniband`), and that `NCCL_IB_HCA` matches `ibv_devices`.
+
+</Hint>
+
+<Solution>
+
+What "good" looks like varies by cluster, so compare against your provider's published numbers. The shape is always the same:
+
+- `iperf3` (TCP) gets tens of Gb/s and burns CPU.
+- `ib_write_bw` gets close to the NIC's line rate.
+- Cross-node `all_reduce_perf` with a healthy RDMA fabric shows large-message busbw **several times higher** than the socket fallback, and small-message latency in the tens of microseconds, not milliseconds.
+
+The single most valuable output is the `NCCL_DEBUG` line naming the transport. Save it in your notes for every new cluster.
+
+</Solution>
+
+</Lab>

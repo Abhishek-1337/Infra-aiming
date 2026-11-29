@@ -1,0 +1,147 @@
+## Load testing and the knee
+
+The goal of a load test is not "how many tok/s can it do". It's: **what load can it take while meeting the SLO**, and how does it fail beyond that?
+
+1. Use realistic prompt and output length distributions (sample your real traffic if you have it).
+2. Ramp the request rate in steps, holding each long enough for queues to stabilize (2–5 minutes).
+3. Plot p95 TTFT and p95 ITL against rate. Find the **knee**, where latency starts climbing fast.
+4. Set your autoscaling target and alert thresholds below the knee.
+
+Predict first: if one replica's knee is at 6 req/s, where is the knee for 3 replicas? Exactly 18? More? Less? Then use the simulator.
+
+<CapacitySim />
+
+<Lab id="observability-load-test" title="Load test, find the knee, write alerts" level="intermediate" time="60 min" env="the stack from the previous lab; Python with locust">
+
+<NoGpu title="Works on the CPU stack too">
+
+Run the same locustfile against your llama-server or simulator (change `"model"` to whatever name your server reports at `/v1/models`). A CPU server saturates at a few concurrent users, so start with 1–2 users and add 1 at a time. The knee shows up sooner, which makes it *easier* to see. With the simulator, set a fixed TTFT and inter-token latency plus a low max-concurrency, and you'll get a textbook queueing curve to compare against the CapacitySim above.
+
+</NoGpu>
+
+
+<Step n={1} title="A streaming load test">
+
+Save as `locustfile.py`:
+
+```python
+import json, random, time
+from locust import HttpUser, task, between, events
+
+PROMPTS = ["Explain TCP slow start.", "Write a haiku about GPUs.",
+           "Summarize the causes of World War I in 200 words."]
+
+class Chat(HttpUser):
+    wait_time = between(0.5, 2)
+
+    @task
+    def chat(self):
+        body = {"model": "Qwen/Qwen2.5-1.5B-Instruct", "stream": True,
+                "max_tokens": random.choice([64, 256, 512]),
+                "messages": [{"role": "user", "content": random.choice(PROMPTS)}]}
+        start = time.perf_counter()
+        first = None
+        with self.client.post("/v1/chat/completions", json=body, stream=True,
+                              catch_response=True, name="chat") as r:
+            for line in r.iter_lines():
+                if line and first is None:
+                    first = time.perf_counter()
+                    events.request.fire(request_type="TTFT", name="ttft",
+                        response_time=(first - start) * 1000, response_length=0,
+                        exception=None, context={})
+            r.success()
+```
+
+Run: `locust -f locustfile.py --host http://localhost:8000` and open `localhost:8089`.
+
+</Step>
+
+<Step n={2} title="Ramp and watch">
+
+Increase users in steps (5, 10, 20, 50, 100, 200), holding each for 2–3 minutes. Watch both the Locust charts and your Grafana dashboard. Record p95 TTFT, waiting requests and tokens/s at each step.
+
+</Step>
+
+<Step n={3} title="Write alert rules">
+
+Write Prometheus alerting rules for: p95 TTFT over your SLO for 5 minutes, waiting requests above a threshold for 5 minutes, any preemptions sustained, and the scrape target being down.
+
+</Step>
+
+<Hint>
+For the TTFT alert, wrap the `histogram_quantile` query from this module in a comparison, e.g. `> 1`, and add `for: 5m` so a single spike doesn't page anyone.
+</Hint>
+
+<Solution>
+
+```yaml
+groups:
+  - name: llm-serving
+    rules:
+      - alert: HighTTFT
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m]))) > 1
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "p95 TTFT above 1s for {{ $labels.model_name }}" }
+      - alert: RequestsQueueing
+        expr: sum by (model_name) (vllm:num_requests_waiting) > 10
+        for: 5m
+        labels: { severity: ticket }
+      - alert: KVCachePreemptions
+        expr: sum(rate(vllm:num_preemptions_total[10m])) > 0
+        for: 15m
+        labels: { severity: ticket }
+      - alert: LLMTargetDown
+        expr: up{job="vllm"} == 0
+        for: 2m
+        labels: { severity: page }
+```
+
+During the ramp you should see: TTFT flat while `waiting` stays at 0, then the knee exactly where `waiting` starts climbing and KV usage approaches 100%. Tokens/s keeps rising a bit past the knee and then plateaus: throughput looks great while users suffer, which is why you alert on TTFT and queueing, not throughput.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 15" title="Instrument tinyserve like a production engine">
+
+tinyserve exposes `/metrics` from `tinyserve/metrics.py` (about 150 lines, no dependencies). Read it first: it's the clearest way to see what a Prometheus histogram really is (cumulative `_bucket{le=...}` counters plus `_sum` and `_count`). Its names mirror vLLM's, with `tinyserve:` instead of `vllm:`.
+
+```bash
+python -m tinyserve.server --model HuggingFaceTB/SmolLM2-135M-Instruct --port 8001 &
+curl -s localhost:8001/metrics | grep -v '^#' | head -20
+```
+
+Add it as a second scrape target in the Prometheus config from lab 1:
+
+```yaml
+  - job_name: tinyserve
+    static_configs:
+      - targets: ["host.docker.internal:8001"]
+```
+
+Build the same panels you built for vLLM. Only the prefix changes:
+
+```promql
+# p95 time to first token
+histogram_quantile(0.95, sum by (le) (rate(tinyserve:time_to_first_token_seconds_bucket[1m])))
+# p95 inter-token latency
+histogram_quantile(0.95, sum by (le) (rate(tinyserve:inter_token_latency_seconds_bucket[1m])))
+# output tokens/s, queue depth, KV usage, preemptions/min
+sum(rate(tinyserve:generation_tokens_total[1m]))
+sum(tinyserve:num_requests_waiting)
+max(tinyserve:kv_cache_usage_perc)
+sum(rate(tinyserve:num_preemptions_total[5m])) * 60
+```
+
+Tip: make the prefix a Grafana dashboard variable (`vllm` / `tinyserve`) and one dashboard covers both engines.
+
+**Your tasks:**
+
+1. Run the load test from lab 2 against tinyserve with deliberately tight memory (`--num-kv-blocks 40`). Which panel shows trouble first: queue depth, KV usage or preemptions? Does that match what you'd expect from module 08?
+2. **Add a metric vLLM has and tinyserve lacks:** `tinyserve:request_queue_time_seconds`, the time from arrival to first scheduling. `Sequence` already records `arrival_time` and `first_scheduled_time`, and `EngineObserver.on_first_token` is a good place to observe it. Then explain a TTFT spike as "queueing" vs "slow prefill" from the dashboard alone.
+3. Compare `curl localhost:8000/metrics` on vLLM with tinyserve's. List three vLLM metrics you'd want in production and say what each one would have told you during this module's labs.
+
+</Project>

@@ -1,0 +1,112 @@
+## Step 4: static batching
+
+A decode step on one sequence is a matrix × vector product, which is memory-bound (module 02). Batching B sequences turns it into a matrix × matrix product for almost the same memory traffic. The classic way is to **left-pad** the prompts to one length and decode them together:
+
+```python
+ids[b, L - len(p):] = p                 # left-pad
+valid[b, L - len(p):] = True
+positions = valid.cumsum(-1) - 1        # each row's real tokens start at position 0
+mask = causal & valid[:, None, :]       # never attend to padding
+```
+
+**M4 CPU, 64 tokens:** batch 1 gives 90 tok/s, batch 8 gives **355 tok/s in total** but only 44 tok/s per sequence. Throughput went up about 4×, and each user got about 2× slower. That trade-off never goes away.
+
+Static batching has two problems:
+
+1. **Everyone waits for the longest.** A request that wants 8 tokens sits in its slot until the 256-token one finishes.
+2. **Nobody can join.** New requests wait until the whole batch is done.
+
+Before the next section, predict how much throughput static batching wastes when output lengths vary a lot. Then use the simulator.
+
+<BatchingSim />
+
+## Step 5: continuous batching
+
+The fix (Orca, OSDI '22) is to **schedule per step, not per batch.** Each iteration:
+
+1. Finished sequences leave, and their memory is freed.
+2. Waiting sequences join, if there's a free seat and memory.
+3. One forward pass runs over *every* running sequence. Newcomers run their prompt (prefill) in the **same pass** as everyone else's single decode token.
+
+This needs two things the padded batch can't give you.
+
+### Packed batches
+
+Different sequences contribute different numbers of tokens to a step: 300 prompt tokens for a newcomer, 1 for each decoding sequence. Padding everything to 300 would waste most of the compute. Instead, **pack** all new tokens into one flat `[T]` tensor, and keep metadata that says which tokens belong to whom:
+
+```text
+step tokens  = [ p p p p p p p | d | d | d ]   T = 10
+belongs to     seq A (prefill)   B   C   D
+positions      0 1 2 3 4 5 6    41  17  88
+```
+
+The linear layers (most of the FLOPs) don't care about sequence boundaries: they run on `[T, hidden]`. Only attention needs to know which keys each query may see.
+
+### A slot pool for K/V
+
+Give the whole cache one big tensor per layer, `k_cache[layer]` of shape `[num_slots, kv_heads, head_dim]`. Every token's K/V lives in exactly one **slot**. In this module each running sequence reserves a contiguous region of `max_model_len` slots, so token *p* of the sequence in region *r* lives at slot `r × max_model_len + p`. Module 08 changes only this mapping.
+
+Per step, build an `AttnMeta`:
+
+```python
+@dataclass
+class AttnMeta:
+    write_slots: Tensor   # [T]        where each new token's K/V goes
+    gather_slots: Tensor  # [B, Kmax]  every slot of each sequence's context (padded)
+    q_batch_idx: Tensor   # [T]        which sequence each new token belongs to
+    q_pos_idx: Tensor     # [T]        its index among that sequence's new tokens
+    mask: Tensor          # [B, 1, Qmax, Kmax] causal, per sequence
+```
+
+Attention then becomes write → gather → attend:
+
+```python
+k_cache[meta.write_slots] = k                     # 1) store this step's K/V
+K = k_cache[meta.gather_slots].transpose(1, 2)    # 2) [B, kv_heads, Kmax, d]
+V = v_cache[meta.gather_slots].transpose(1, 2)
+Q = q.new_zeros(B, Qmax, n_heads, d)
+Q[meta.q_batch_idx, meta.q_pos_idx] = q           # 3) unpack queries
+out = F.scaled_dot_product_attention(Q.transpose(1, 2), K_rep, V_rep, attn_mask=meta.mask)
+```
+
+Real engines skip the gather: their attention kernels read K/V straight from the slots. That's one source of the speed gap you'll measure in module 08. Here, clarity wins.
+
+### The scheduler and the step
+
+Each `Sequence` tracks `num_computed_tokens`, the number of tokens whose K/V is already in the cache. Each step feeds `all_tokens[num_computed_tokens:]`. After a token is sampled, the sequence is one token ahead of its cache again, and that one token is next step's decode.
+
+```python
+def schedule(self):
+    out, budget = SchedulerOutput(), self.max_num_batched_tokens
+    for seq in self.running:                                   # decodes first
+        n = min(seq.num_tokens - seq.num_computed_tokens, budget)
+        self.kv.allocate(seq, n); out.scheduled.append((seq, n)); budget -= n
+    while self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
+        seq = self.waiting[self.policy.pick_next(self.waiting)]  # FCFS: index 0
+        n = min(seq.num_tokens - seq.num_computed_tokens, budget)
+        if not self.kv.allocate(seq, n):
+            break                                              # no memory: wait
+        self.waiting.remove(seq); self.running.append(seq); out.scheduled.append((seq, n)); budget -= n
+    return out
+```
+
+```python
+def step(self):
+    out = self.scheduler.schedule()
+    tokens, positions, meta = self.pack(out)        # flat batch + AttnMeta
+    logits = self.model(tokens, positions, meta, self.kv.k, self.kv.v, logits_indices)
+    for seq, n in out.scheduled:
+        seq.num_computed_tokens += n
+    for seq in sequences_that_reached_their_end:    # only they get a new token
+        tok = sample(logits[i], seq.params)
+        seq.output_token_ids.append(tok)
+        if tok in eos or len(seq.output_token_ids) == seq.params.max_tokens:
+            self.scheduler.finish(seq)              # leaves the batch, frees its memory
+```
+
+Two details matter:
+
+- **Compute logits only where you'll sample.** The LM head on SmolLM2 is 576 × 49,152, so running it on all 300 prompt tokens would be pure waste. Pass `logits_indices`.
+- **The token budget** (`max_num_batched_tokens`) caps the tokens in one step. A prompt longer than the remaining budget gets a partial chunk now and the rest next step. That's chunked prefill, which you'll experiment with in module 08.
+
+**M4 CPU, 32 requests, output lengths 8–256, 8 seats:** static batching gives 121 useful tok/s, continuous batching **239 useful tok/s (1.98×)**. Same model, same math, different scheduling.

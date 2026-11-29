@@ -1,0 +1,36 @@
+## Will it fit? Do the math before you rent
+
+Rule of thumb for BF16: **VRAM needed ≈ 2 GB per billion parameters, plus KV cache, plus 1–3 GB overhead.** So:
+
+- 1–3B models: anything, including laptops.
+- 7–8B: a 24 GB GPU (L4, A10G, 4090) comfortably, a 16 GB T4 only with quantization or tiny context.
+- 14B: 40–48 GB, or a 24 GB GPU with 4-bit quantization.
+- 70B: 2× 80 GB GPUs in BF16, or 1× 80 GB with FP8 / 4-bit (tight).
+
+<Callout type="info" title="Predict first">
+You have one A10G (24 GB). Can vLLM serve Llama 3.1 8B in BF16 with `--max-model-len 32768`? Decide yes/no, then check the calculator. What's the largest context that works for, say, 4 concurrent users?
+</Callout>
+
+<VramCalculator defaultModel="llama-8b" defaultGpu="a10g" />
+
+## Key vLLM flags
+
+```bash
+# --max-model-len           cap context: limits KV reserved per sequence
+# --gpu-memory-utilization  fraction of VRAM vLLM may take (weights + KV + activations)
+# --max-num-seqs            max sequences batched at once
+# --dtype auto              use the model's dtype (bf16)
+# --api-key                 require a bearer token
+# --served-model-name       the "model" name clients send
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-seqs 64 \
+  --dtype auto \
+  --api-key "$VLLM_API_KEY" \
+  --served-model-name qwen7b
+```
+
+- vLLM pre-allocates the KV cache at startup. If the model's default context (e.g. 128k) can't fit even once, it **refuses to start** and tells you to lower `--max-model-len` or raise `--gpu-memory-utilization`. Read that log line; it also tells you the max concurrency it computed.
+- At startup it logs something like `# GPU blocks: N` and `Maximum concurrency for 8192 tokens per request: X`. That's the calculator above, computed for real.
+- `--enforce-eager` disables CUDA graphs: faster startup and less memory, slower decode. Useful for debugging.

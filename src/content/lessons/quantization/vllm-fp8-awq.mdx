@@ -1,0 +1,101 @@
+<Lab id="quantization-vllm-fp8-awq" title="BF16 vs FP8 vs AWQ in vLLM" level="advanced" time="90 min" env="GPU with ≥24 GB; FP8 compute needs Ada/Hopper (L4, L40S, 4090, H100)">
+
+<NoGpu title="FP16 vs AWQ on a free T4, GGUF on a laptop, FP8 from published numbers">
+
+**Free T4 (Colab/Kaggle):** the T4 is a Turing GPU, so it has **no FP8 tensor cores and no BF16**. You can still run the 16-bit vs 4-bit half of the lab with a model that fits in 16 GB:
+
+```bash
+!nohup vllm serve Qwen/Qwen2.5-3B-Instruct --dtype half --max-model-len 4096 > fp16.log 2>&1 &
+# ...measure, then kill it (!pkill -f "vllm serve") and start the 4-bit version:
+!nohup vllm serve Qwen/Qwen2.5-3B-Instruct-AWQ --max-model-len 4096 > awq.log 2>&1 &
+```
+
+Compare model memory and KV capacity from the logs, run the load script and the `lm_eval` step with `--limit 100`. Skip steps for `--quantization fp8` and `--kv-cache-dtype fp8`: on a T4 they either fail or fall back to slower paths, which doesn't teach the real trade-off.
+
+**No GPU:** the GGUF ladder lab above already covers the core lesson (bits vs size vs decode speed vs quality). Add a Q8_0 vs Q4_K_M comparison on GSM8K-style questions by pointing `lm_eval` at `llama-server`'s `/v1/completions`.
+
+**For FP8:** read published numbers instead. vLLM's quantization docs and model cards of FP8 checkpoints (e.g. the `-FP8` variants on Hugging Face) usually report accuracy vs BF16. Write down the memory saving and the accuracy delta, and decide whether you'd ship it. That decision is the skill this lab trains.
+
+</NoGpu>
+
+<Step n={1} title="Serve three variants (one at a time)">
+
+```bash
+# BF16 baseline
+vllm serve Qwen/Qwen2.5-7B-Instruct --max-model-len 4096
+# FP8, quantized on the fly at load time
+vllm serve Qwen/Qwen2.5-7B-Instruct --max-model-len 4096 --quantization fp8
+# 4-bit AWQ, pre-quantized checkpoint (quantization method auto-detected from its config)
+vllm serve Qwen/Qwen2.5-7B-Instruct-AWQ --max-model-len 4096
+```
+
+For each, record from the startup log: model memory (GB) and the KV cache capacity (tokens).
+
+</Step>
+
+<Step n={2} title="Throughput at low and high concurrency">
+
+Reuse the async load script from module 04 at 1 and 64 concurrent requests. Record tok/s per request and total.
+
+</Step>
+
+<Step n={3} title="Quality">
+
+```bash
+uv pip install "lm_eval[api]"
+lm_eval --model local-completions --tasks gsm8k --limit 200 \
+  --model_args model=Qwen/Qwen2.5-7B-Instruct,base_url=http://localhost:8000/v1/completions,num_concurrent=16,tokenized_requests=False
+```
+
+Change `model=` to match whichever variant is being served. Compare the GSM8K scores.
+
+</Step>
+
+<Step n={4} title="Bonus: FP8 KV cache">
+
+Add `--kv-cache-dtype fp8` to the BF16 run. How much does KV capacity grow? Does the GSM8K score move?
+
+</Step>
+
+<Hint>
+If the lm_eval run complains about the tokenizer, add `tokenizer=Qwen/Qwen2.5-7B-Instruct` to `--model_args`. `--limit 200` keeps it to a few minutes; differences of 1–2 points on 200 questions are within noise.
+</Hint>
+
+<Solution>
+
+Expect roughly: BF16 ~15 GB weights, FP8 ~8 GB, AWQ ~5.5 GB, with KV capacity growing accordingly (2–3× more tokens). At concurrency 1, AWQ and FP8 are noticeably faster per request than BF16 (fewer bytes per token). At concurrency 64, FP8 usually stays ahead (8-bit tensor-core math), while AWQ's advantage shrinks because dequantization work grows with batch. GSM8K for FP8 is typically within noise of BF16; AWQ often drops a point or a few. Your conclusion should be a recommendation, e.g. "FP8 weights + FP8 KV by default on H100; AWQ when memory-constrained on older GPUs".
+
+</Solution>
+
+</Lab>
+
+<VramCalculator defaultModel="qwen-32b" defaultGpu="4090" />
+
+Use the calculator above to answer: what's the smallest single GPU that can serve Qwen2.5 32B at 4-bit with 8 users at 8k context? And at FP8?
+
+<Project stage="module 05 · optional" title="Precision and memory inside tinyserve">
+
+Quantization tools hide the mechanics. tinyserve doesn't. Load the same model at different precisions and measure what actually changes:
+
+```bash
+for dt in float32 bfloat16; do
+  python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --dtype $dt --port 8001 &
+  sleep 30   # wait for the model to load
+  curl -s localhost:8001/health          # kv_cache_bytes: the KV pool is in the same dtype
+  python -m tinyserve.bench --base-url http://localhost:8001/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+    --num-prompts 20 --concurrency 1 --input-len 128 --output-len 64
+  kill %1
+done
+```
+
+Watch process memory while it runs: Activity Monitor on macOS, `nvidia-smi` on a GPU, `ps -o rss= -p <pid>` anywhere. On a GPU, also try `--dtype float16`. On a CPU, half-precision matmuls can be *slower* than float32 because many CPUs have no fast fp16/bf16 path. That's exactly the "fewer bytes doesn't automatically mean faster" lesson from this module.
+
+**Stretch: int8 weight-only quantization in about 40 lines.** Replace every `nn.Linear` in `model.py` with a `QuantLinear` that stores `int8` weights plus one fp32 scale per output row (absmax / 127), and dequantizes inside `forward`. Then measure three things:
+
+1. Weight memory: should be about 4× smaller than fp32.
+2. Quality: the max difference in logits vs the original, and whether greedy outputs still match for a few prompts.
+3. Speed: without a fused int8 kernel, dequantizing on the fly is usually *slower*. Explain why, using the roofline from module 02.
+
+Treat this as an experiment, not a feature: real engines use kernels (Marlin, Machete, llama.cpp's K-quant kernels) that never materialize the full-precision weights.
+
+</Project>

@@ -1,0 +1,58 @@
+<Notebook id="multi-gpu-notes" prompt="Topology (NV# or PCIe), all-reduce busbw and small-message latency, TP=1 vs TP=2 vs 2 replicas, tinyserve TP=1 vs TP=N and all-reduce share:" />
+
+<Curiosity>
+
+- In the simulator, set TP=8 over 100 GbE. Why does nobody run tensor parallelism across nodes over regular Ethernet?
+- `nvidia-smi topo -m` sometimes shows GPUs on different CPU sockets (`SYS`). Pin a 2-GPU TP job to two GPUs on the same socket, then on different sockets. Does it matter?
+- Why do attention head counts constrain tensor parallel size? Try `--tensor-parallel-size 3` on a model with 32 attention heads and 8 KV heads. Read the error. Then try `torchrun --nproc-per-node 2 -m tinyserve.tp` on SmolLM2-135M (9 heads). vLLM can *replicate* KV heads when TP is larger than the KV head count. How would you add that to `tp.py`?
+- `tp.py` replicates the embedding and `lm_head` on every rank. For a 128k-token vocabulary, how much memory is that per GPU? vLLM splits the vocabulary across ranks instead. What communication does that add?
+- MoE models activate only a fraction of their parameters per token. Does that make decode memory-bound or compute-bound? What happens to that answer at batch size 512?
+
+</Curiosity>
+
+<Quiz
+  id="multi-gpu"
+  questions={[
+    {
+      q: "An 8B model fits comfortably on one GPU and you need 4× more throughput. Best first move?",
+      options: ["Tensor parallel 4", "Pipeline parallel 4", "Run 4 replicas behind a load balancer", "Expert parallel"],
+      answer: 2,
+      explain: "Replicas need no inter-GPU communication and scale nearly linearly. Split only when the model doesn't fit or latency demands it."
+    },
+    {
+      q: "Why does tensor parallelism usually stay within one node?",
+      options: ["Licenses forbid cross-node TP", "It needs ~2 all-reduces per layer per step, so it needs very fast, low-latency links like NVLink", "Kubernetes can't schedule it", "It only works with FP8"],
+      answer: 1,
+      explain: "Hundreds of small all-reduces per token make interconnect latency and bandwidth critical."
+    },
+    {
+      q: "What does pipeline parallelism do to the latency of a single request's tokens?",
+      options: ["Divides it by the number of stages", "Roughly nothing good: each token still passes through every stage in order", "Doubles throughput for that request", "Removes KV cache needs"],
+      answer: 1,
+      explain: "PP gives capacity and throughput with many requests in flight, not lower per-token latency."
+    },
+    {
+      q: "`nvidia-smi topo -m` shows `PHB` between GPU0 and GPU1. What does it mean for TP?",
+      options: ["They're connected by NVLink", "Traffic goes over PCIe through the host bridge, so all-reduce is relatively slow", "The GPUs are on different machines", "The GPUs are MIG partitions"],
+      answer: 1,
+      explain: "`NV#` indicates NVLink. PIX/PXB/PHB/SYS are PCIe paths of increasing distance."
+    },
+    {
+      q: "Which library handles all-reduce between NVIDIA GPUs in vLLM, PyTorch and most training frameworks?",
+      options: ["MPI only", "NCCL", "cuBLAS", "gRPC"],
+      answer: 1,
+      explain: "NCCL implements the collectives and picks the transport (NVLink, PCIe, InfiniBand)."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism", url: "https://arxiv.org/abs/1909.08053", type: "paper", note: "The column/row split behind tensor parallelism." },
+    { title: "vLLM: Parallelism and scaling", url: "https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html", type: "docs", note: "TP, PP, multi-node with Ray, expert parallel." },
+    { title: "NVIDIA nccl-tests", url: "https://github.com/NVIDIA/nccl-tests", type: "repo", note: "Measure collectives on your own hardware." },
+    { title: "NCCL environment variables", url: "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html", type: "docs", note: "Debugging knobs for when multi-GPU jobs hang." },
+    { title: "The Ultra-Scale Playbook", url: "https://huggingface.co/spaces/nanotron/ultrascale-playbook", type: "book", note: "The best visual explanation of every parallelism type (training-focused, but the ideas carry over)." },
+    { title: "Stas Bekman: ML Engineering, network chapter", url: "https://github.com/stas00/ml-engineering/tree/master/network", type: "repo", note: "Interconnects and how to benchmark them." }
+  ]}
+/>

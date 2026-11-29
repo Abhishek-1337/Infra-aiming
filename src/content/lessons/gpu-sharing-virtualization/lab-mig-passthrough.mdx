@@ -1,0 +1,110 @@
+## Lab 2: hardware partitioning and passthrough
+
+<Lab id="gpu-sharing-virtualization-mig-passthrough" title="MIG partitions, and a GPU's path into a VM" level="advanced" time="60 min" env="Part A: an A100/H100 you have root on (a short rented session). Part B: any Linux machine; a GPU is optional">
+
+<NoGpu title="No A100/H100? Read along, then inspect your own machine">
+
+MIG only exists on datacenter GPUs (A100, A30, H100, H200, B200), and many GPU marketplaces don't let you toggle MIG mode. Hyperscaler VMs with a full A100/H100 usually do. Check your provider's docs before renting. Without one:
+
+- Read Part A with the expected outputs below. Then redo the PyRunner above with `MIG_FRACTION = 1/7` and `3/7`: that's exactly the trade-off you'd measure.
+- Do Part B on **any** Linux machine or VM. Without a GPU, look at another device: a NIC or an NVMe drive goes through the same IOMMU and driver-binding machinery. On a Mac, Docker Desktop is itself a Linux VM: `docker run --rm --privileged alpine sh -c "apk add -q pciutils && lspci"` lists its **virtual** (virtio) devices. That's the guest side of virtualization.
+
+</NoGpu>
+
+**Part A: MIG**
+
+<Step n={1} title="Enable MIG mode">
+
+```bash
+sudo nvidia-smi -i 0 -mig 1        # no processes may be using the GPU
+nvidia-smi -i 0 --query-gpu=mig.mode.current,mig.mode.pending --format=csv
+```
+
+If `pending` is `Enabled` but `current` isn't, the GPU needs a reset (`sudo nvidia-smi -i 0 -r`) or, on some VMs, a reboot.
+
+</Step>
+
+<Step n={2} title="List profiles and create instances">
+
+```bash
+sudo nvidia-smi mig -lgip          # GPU instance profiles with their IDs and free counts
+# Example: one 3g + two 2g instances. Profile IDs differ by GPU model, so read them from -lgip
+sudo nvidia-smi mig -cgi 3g.40gb,2g.20gb,2g.20gb -C   # -C also creates the compute instances
+nvidia-smi -L                      # GPU 0 plus "MIG 3g.40gb Device 0: (UUID: MIG-...)" lines
+```
+
+`-cgi` accepts profile names or numeric IDs on recent drivers. If names are rejected, use the IDs from `-lgip`, and check `nvidia-smi mig --help` for your version.
+
+</Step>
+
+<Step n={3} title="Repeat the noisy-neighbour test across instances">
+
+```bash
+CUDA_VISIBLE_DEVICES=MIG-<uuid-of-3g> python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8001 &
+CUDA_VISIBLE_DEVICES=MIG-<uuid-of-2g> python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8002 &
+```
+
+Run lab 1's steps 3 and 4 again. Compare A's p95 with and without B's load, and compare A-on-3g-alone with A-on-the-full-GPU-alone from lab 1.
+
+</Step>
+
+<Step n={4} title="Clean up">
+
+```bash
+sudo nvidia-smi mig -dci && sudo nvidia-smi mig -dgi   # destroy compute, then GPU instances
+sudo nvidia-smi -i 0 -mig 0
+```
+
+</Step>
+
+**Part B: the path into a VM (read-along, then inspect)**
+
+<Step n={5} title="Check the IOMMU and the groups">
+
+```bash
+dmesg | grep -i -e DMAR -e IOMMU | head      # is the IOMMU on? (Intel: intel_iommu=on on the kernel cmdline)
+for d in /sys/kernel/iommu_groups/*/devices/*; do
+  g=${d#*/iommu_groups/}; g=${g%%/*}
+  printf 'group %s  ' "$g"; lspci -nns "${d##*/}"
+done | sort -V
+lspci -nnk | grep -A3 -i -e vga -e 3d        # which driver currently owns each GPU ("Kernel driver in use")
+```
+
+Everything in an IOMMU group must be passed through together. A GPU usually shares its group with its own HDMI audio function, which is fine. Sharing a group with your NVMe drive is not.
+
+</Step>
+
+<Step n={6} title="What binding to vfio-pci would look like (don't run this on your desktop)">
+
+```bash
+# 1. tell vfio-pci to claim the GPU's vendor:device IDs (from lspci -nn, e.g. 10de:xxxx and its audio function)
+echo "options vfio-pci ids=10de:xxxx,10de:yyyy" | sudo tee /etc/modprobe.d/vfio.conf
+# 2. make sure vfio-pci loads before nvidia, rebuild the initramfs, reboot
+# 3. lspci -nnk now shows "Kernel driver in use: vfio-pci"
+# 4. give the device to a VM, e.g. QEMU: -device vfio-pci,host=0000:01:00.0  (or via libvirt / Proxmox)
+```
+
+</Step>
+
+<Callout type="danger" title="Binding a GPU to vfio-pci takes it away from the host">
+
+If that GPU drives your display, the screen goes dark on reboot, and the host's NVIDIA driver (and `nvidia-smi`) no longer sees it. Only do this on a second GPU or a headless server, with SSH or console access as a fallback.
+
+</Callout>
+
+<Hint>
+
+- No `/sys/kernel/iommu_groups` entries inside a cloud VM is normal. The hypervisor did the passthrough, and the guest usually has no virtual IOMMU of its own.
+- In a cloud GPU VM, `lspci` shows the GPU as a "3D controller" with the real NVIDIA device ID, and `systemd-detect-virt` names the hypervisor (`kvm`, `amazon`, `microsoft`…). That's what passthrough looks like from the inside.
+
+</Hint>
+
+<Solution>
+
+Expected MIG result: A's p95 on the 3g instance is **almost unchanged** when B loads the 2g instance. That's hardware isolation of SMs, L2 and memory bandwidth. A-alone on 3g is noticeably slower than A-alone on the full GPU (often 1.5–2× for decode), because A now only has about 3/7 of the bandwidth. That's the price of predictability.
+
+Expected passthrough result: on bare metal with the IOMMU on, you see numbered groups and the NVIDIA driver bound to the GPU. In a cloud VM you see a real-looking GPU and no groups. The isolation happened one layer down, which is exactly why a cloud "GPU VM" performs like bare metal.
+
+</Solution>
+
+</Lab>

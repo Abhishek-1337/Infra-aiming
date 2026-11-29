@@ -1,0 +1,58 @@
+<Curiosity>
+
+- vLLM's `--block-size` defaults to 16. Why not 1, which wastes nothing? Why not 256? (Think about the block table size, kernel memory-access patterns, and prefix-cache hit granularity.)
+- With recompute preemption, a 4k-token conversation preempted at token 3,900 must re-prefill 3,900 tokens. When would swapping to CPU memory win? Estimate both using PCIe bandwidth and your measured prefill speed.
+- Two requests share a 1,000-token prefix but use different `temperature` values. Can they share KV blocks? What about different LoRA adapters (module 19)?
+- Why does prefix caching need a hash *chain* rather than a hash of each block's tokens? Construct two prompts that would collide without the chain.
+- SGLang uses a radix tree over tokens instead of block hashes (RadixAttention). What can a tree do that a hash map of blocks can't?
+
+</Curiosity>
+
+<Notebook id="build-engine-memory-notes" prompt="Your contiguous-vs-paged, preemption, chunked-prefill and prefix-cache numbers, and your ranked explanation of the vLLM gap:" />
+
+<Quiz
+  id="build-engine-memory"
+  questions={[
+    {
+      q: "With the same KV memory, why does a paged cache serve more concurrent requests than a contiguous one?",
+      options: ["Paged attention computes less", "It allocates blocks as sequences actually grow instead of reserving max_model_len per request", "It compresses K/V", "It uses CPU memory"],
+      answer: 1,
+      explain: "Waste drops from 'max_model_len minus actual length' per request to at most block_size − 1 slots."
+    },
+    {
+      q: "In recompute-style preemption, what happens to the victim sequence?",
+      options: ["It is cancelled with an error", "Its KV blocks are freed; later it re-prefills its prompt plus all tokens generated so far", "Its KV is compressed", "It continues on the CPU"],
+      answer: 1,
+      explain: "Generated tokens are kept, so with greedy decoding the final output is identical; only compute is repeated."
+    },
+    {
+      q: "Lowering --max-num-batched-tokens (chunked prefill) mainly trades…",
+      options: ["Memory for accuracy", "Higher TTFT for long prompts in exchange for smoother inter-token latency for everyone else", "Throughput for memory", "Nothing, it's free"],
+      answer: 1,
+      explain: "M4 CPU: ITL p95 394 → 52 ms, TTFT p50 1.2 → 3.8 s."
+    },
+    {
+      q: "Why must a prefix-cache block hash include the previous block's hash?",
+      options: ["To make hashing faster", "K/V for a block depends on every earlier token (positions and attention context), not just its own tokens", "Python requires it", "To support sampling"],
+      answer: 1,
+      explain: "Identical tokens at different positions or after different prefixes have different K/V."
+    },
+    {
+      q: "At batch 1, tinyserve decodes at about the same speed on the M4 CPU and the M4 GPU. The most likely cause is:",
+      options: ["The GPU is broken", "Per-step overhead (Python, many small kernel launches) dominates, not memory bandwidth or FLOPs", "The model is too big", "MPS doesn't support float16"],
+      answer: 1,
+      explain: "The weights should stream in about 3 ms, but each step takes about 12 ms. CUDA graphs and kernel fusion (module 09) attack exactly this."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Efficient Memory Management for LLM Serving with PagedAttention (vLLM, SOSP '23)", url: "https://arxiv.org/abs/2309.06180", type: "paper", note: "The paper behind this module. Read sections 3–4 now that you've built it." },
+    { title: "SARATHI: chunked prefills and piggybacked decodes", url: "https://arxiv.org/abs/2308.16369", type: "paper", note: "Where chunked prefill comes from, with the latency analysis." },
+    { title: "SGLang: RadixAttention", url: "https://arxiv.org/abs/2312.07104", type: "paper", note: "Prefix caching with a radix tree instead of block hashes." },
+    { title: "vLLM docs: automatic prefix caching design", url: "https://docs.vllm.ai/en/latest/design/prefix_caching.html", type: "docs", note: "How production vLLM hashes and evicts blocks. Compare it with yours." },
+    { title: "vLLM v1 scheduler source", url: "https://github.com/vllm-project/vllm/tree/main/vllm/v1/core", type: "repo", note: "The production version of scheduler.py and block_manager.py." },
+    { title: "nano-vllm", url: "https://github.com/GeeeekExplorer/nano-vllm", type: "repo", note: "A compact implementation with paged KV, prefix caching and CUDA graphs. Diff it against tinyserve." }
+  ]}
+/>

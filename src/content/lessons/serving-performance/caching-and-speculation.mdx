@@ -1,0 +1,76 @@
+## Prefix caching
+
+Most real traffic repeats itself: the same 2,000-token system prompt on every request, multi-turn chats that resend the whole history, RAG templates, few-shot examples. Without caching, each request re-runs prefill over that shared text.
+
+With **automatic prefix caching**, the engine hashes each full KV block by its token content (and everything before it). If a new request starts with the same tokens, it reuses those blocks and only prefills the new suffix. In vLLM this is `--enable-prefix-caching` (on by default in the V1 engine); SGLang's **RadixAttention** does the same with a radix tree over prefixes.
+
+<PyRunner
+  title="Simulate a prefix cache hit rate"
+  code={`
+import random
+random.seed(1)
+
+BLOCK = 16          # tokens per KV block
+SYSTEM = 1200       # shared system prompt tokens
+N = 2000            # requests
+
+def blocks_for(prefix_id, user_tokens):
+    # A request = shared system prompt + per-user conversation prefix + new question.
+    # Each block is identified by (what came before, block index), like a chained hash.
+    keys = []
+    total = SYSTEM + user_tokens
+    for b in range(total // BLOCK):
+        start = b * BLOCK
+        if start + BLOCK <= SYSTEM:
+            keys.append(("sys", b))
+        else:
+            keys.append((prefix_id, b))
+    return keys, total
+
+cache = set()
+hit_tokens = 0
+all_tokens = 0
+for i in range(N):
+    # 70% of requests continue one of 50 ongoing conversations, 30% are brand new
+    if random.random() < 0.7:
+        conv = random.randrange(50)
+    else:
+        conv = "new-" + str(i)
+    keys, total = blocks_for(conv, random.randint(100, 800))
+    for k in keys:
+        if k in cache:
+            hit_tokens += BLOCK
+        cache.add(k)
+    all_tokens += total
+
+print("prefill tokens requested:", all_tokens)
+print("served from cache:       ", hit_tokens)
+print(f"hit rate: {hit_tokens/all_tokens:.1%}")
+# Experiments:
+#  1. Set SYSTEM = 0. How much of the win was the system prompt?
+#  2. Put a timestamp at the START of the system prompt (make every 'sys' key unique). What happens?
+#  3. Real caches are finite: add LRU eviction with a max size and watch the hit rate drop.
+`}
+/>
+
+<Callout type="warn" title="Prefix caching is order-sensitive">
+The cache only matches an exact prefix. Put stable content (system prompt, tool definitions, few-shot examples) **first** and volatile content (date, user name, the question) **last**. A timestamp at the top of the system prompt silently disables caching.
+</Callout>
+
+## Chunked prefill
+
+Prefill of a 30k-token prompt is a big compute-bound job. If the scheduler runs it in one go, every other user's decode stalls for hundreds of milliseconds: an ITL spike for everyone.
+
+**Chunked prefill** splits long prompts into chunks (bounded by `--max-num-batched-tokens`) and mixes them with ongoing decode steps. Decode-heavy steps are memory-bound and leave compute idle; prefill chunks fill that idle compute. vLLM's V1 engine has it on by default. Smaller chunks give smoother ITL; larger chunks give better TTFT for the long prompt.
+
+## Speculative decoding
+
+At low batch sizes, decode is memory-bound: the GPU's math units are mostly idle while weights stream in. **Speculative decoding** uses that idle compute:
+
+1. A cheap **draft** proposes k tokens (a small model, n-gram lookup from the prompt, or extra prediction heads like Medusa / EAGLE).
+2. The big **target** model checks all k tokens in **one** forward pass (same weight read as generating one token).
+3. Accept the longest prefix the target agrees with, plus one token from the target itself.
+
+The output distribution is mathematically identical to the target model alone. If the draft is right ~70% of the time with k=4, you get roughly 2–3 tokens per expensive step.
+
+The catch: it helps **latency at low concurrency**. At high batch sizes the GPU is already busy, and verification overhead can **reduce** throughput. Measure both.

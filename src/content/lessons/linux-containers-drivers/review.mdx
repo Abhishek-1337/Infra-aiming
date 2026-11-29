@@ -1,0 +1,57 @@
+<Notebook id="linux-containers-drivers-notes" prompt="Driver version, max CUDA, torch CUDA, and every error message you hit (copy them verbatim):" />
+
+<Curiosity>
+
+- Run `strace -f -e trace=openat python -c "import torch; torch.cuda.init()" 2>&1 | grep -i nvidia`. Which files does PyTorch open to talk to the GPU?
+- What does `nvidia-smi -pm 1` (persistence mode) change, and why do cloud images turn it on? Time `nvidia-smi` with it off and on.
+- Run two containers on the same GPU, each allocating 60% of VRAM. What happens to the second one? (Spoiler for module 13: GPUs don't have memory limits per container by default.)
+- Check `dmesg | grep -i xid` on a busy machine. Look up what the Xid number means in NVIDIA's Xid catalog.
+
+</Curiosity>
+
+<Quiz
+  id="linux-containers-drivers"
+  questions={[
+    {
+      q: "nvidia-smi says 'CUDA Version: 12.2'. What does that number mean?",
+      options: ["The CUDA toolkit installed on the host", "The highest CUDA runtime version this driver supports", "The CUDA version PyTorch is using", "The version of nvcc"],
+      answer: 1,
+      explain: "It's the driver's ceiling. The actual runtime comes from your wheel or image and must be at or below it."
+    },
+    {
+      q: "Which part of the stack must be installed on the host and cannot live in the container?",
+      options: ["cuBLAS", "The CUDA runtime", "The NVIDIA kernel driver", "PyTorch"],
+      answer: 2,
+      explain: "The kernel module is part of the host kernel. The Container Toolkit injects the matching user-space driver libraries into containers."
+    },
+    {
+      q: "Your multi-GPU training job in Docker crashes with bus errors in the DataLoader. First thing to try?",
+      options: ["Reinstall CUDA", "Add --ipc=host or a larger --shm-size", "Downgrade Python", "Disable the GPU"],
+      answer: 1,
+      explain: "Docker's default 64 MB /dev/shm is too small for DataLoader workers and NCCL."
+    },
+    {
+      q: "GPU-Util shows 100% but power draw is 30% of the cap. The most likely explanation?",
+      options: ["The GPU is at maximum performance", "Kernels are running constantly but doing little work, e.g. memory-bound or tiny kernels", "nvidia-smi is broken", "The GPU is overheating"],
+      answer: 1,
+      explain: "GPU-Util is the fraction of time any kernel runs, not how much of the chip is used."
+    },
+    {
+      q: "With CUDA_VISIBLE_DEVICES=2, what does PyTorch call that GPU?",
+      options: ["cuda:2", "cuda:0", "cuda:1", "It can't see any GPU"],
+      answer: 1,
+      explain: "Visible devices are renumbered from 0 inside the process."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "NVIDIA Container Toolkit install guide", url: "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html", type: "docs", note: "The canonical setup for Docker, containerd and Podman." },
+    { title: "CUDA compatibility (driver vs runtime)", url: "https://docs.nvidia.com/deploy/cuda-compatibility/", type: "docs", note: "Forward and minor-version compatibility explained by NVIDIA." },
+    { title: "nvidia-smi documentation", url: "https://docs.nvidia.com/deploy/nvidia-smi/index.html", type: "docs", note: "Every query field and what it means." },
+    { title: "NVIDIA Xid errors catalog", url: "https://docs.nvidia.com/deploy/xid-errors/index.html", type: "docs", note: "Decode the hardware/driver errors you'll see in dmesg." },
+    { title: "PyTorch: get started locally", url: "https://pytorch.org/get-started/locally/", type: "docs", note: "Which wheel/index for which CUDA version." },
+    { title: "uv documentation", url: "https://docs.astral.sh/uv/", type: "docs", note: "Fast, reproducible Python environments." }
+  ]}
+/>

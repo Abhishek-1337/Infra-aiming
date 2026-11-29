@@ -1,0 +1,66 @@
+## Why a naive server wastes your GPU
+
+In module 03 you saw that one decode step reads **all the weights** from memory to produce **one token per sequence**. For Llama 3.1 8B in BF16 that's ~16 GB read per step. On an H100 (~3.35 TB/s) that's ~5 ms per step, whether the step produces 1 token or 64.
+
+So the single most important serving trick is: **put more sequences in each step.** Everything in this module is a variation on that idea, plus the problems it causes (memory for the KV cache, fairness, latency).
+
+| Technique | What it fixes | Typical win |
+|---|---|---|
+| Continuous batching | Idle batch slots while waiting for the longest request | 2–20× throughput vs static batching |
+| PagedAttention | KV cache fragmentation and over-reservation | 2–4× more concurrent sequences |
+| Prefix caching | Recomputing the same system prompt / chat history | Big TTFT cuts on shared prefixes |
+| Chunked prefill | Long prompts stalling everyone's decode | Smoother inter-token latency |
+| Speculative decoding | Decode being memory-bound at low batch | 1.5–3× lower latency per user |
+| Quantization (module 05) | Weights and KV taking too many bytes | More room for batch, faster reads |
+
+## The metrics that matter
+
+Before tuning anything, learn the vocabulary. Every serious benchmark reports these:
+
+- **TTFT (time to first token).** From request arrival to the first streamed token. Dominated by queueing + prefill. Users feel this as "is it thinking?".
+- **ITL / TPOT (inter-token latency / time per output token).** Gap between streamed tokens. Users feel this as reading speed. ~20–50 ms (20–50 tok/s) feels fast for chat.
+- **E2E latency.** `TTFT + (output_tokens − 1) × TPOT`.
+- **Throughput.** Total output tokens/s (or requests/s) across all users.
+- **Goodput.** Throughput counting only requests that met your SLO (e.g. TTFT under 1 s *and* TPOT under 50 ms). This is the number that actually matters to a business.
+
+<KeyIdea>
+Throughput and per-user latency pull in opposite directions. A bigger batch means more total tokens/s but each step takes a bit longer. Serving is choosing a point on that curve, then defending it.
+</KeyIdea>
+
+Always look at **percentiles** (p50, p90, p99), not averages. One request stuck behind a 30k-token prompt ruins p99 while the mean barely moves.
+
+<PyRunner
+  title="Compute TTFT / TPOT percentiles from raw timings"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+n = 500
+# Fake per-request measurements (seconds). Replace with your own benchmark output.
+ttft = rng.lognormal(mean=np.log(0.25), sigma=0.5, size=n)
+# a few requests got stuck behind a huge prompt
+ttft[rng.choice(n, 10, replace=False)] += 3.0
+out_tokens = rng.integers(50, 600, size=n)
+tpot = rng.normal(0.030, 0.004, size=n).clip(0.015)
+
+e2e = ttft + (out_tokens - 1) * tpot
+
+def pct(name, x, unit="ms", scale=1000):
+    p50, p90, p99 = np.percentile(x, [50, 90, 99]) * scale
+    print(f"{name:6s} mean={x.mean()*scale:8.1f}  p50={p50:8.1f}  p90={p90:8.1f}  p99={p99:8.1f} {unit}")
+
+pct("TTFT", ttft)
+pct("TPOT", tpot)
+pct("E2E", e2e, "s", 1)
+
+# Goodput: requests meeting BOTH SLOs
+slo_ttft, slo_tpot = 1.0, 0.040
+ok = (ttft <= slo_ttft) & (tpot <= slo_tpot)
+total_time = 60.0  # pretend the benchmark ran for 60 s
+print()
+print(f"throughput: {out_tokens.sum()/total_time:,.0f} tok/s")
+print(f"goodput:    {out_tokens[ok].sum()/total_time:,.0f} tok/s  ({ok.mean():.1%} of requests met SLO)")
+# Try: tighten slo_tpot to 0.032. What happens to goodput?
+`}
+/>

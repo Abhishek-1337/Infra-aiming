@@ -1,0 +1,43 @@
+## Where the time goes: 6·N·D
+
+A useful rule from the scaling-law papers: training a dense transformer costs about **6 × N × D FLOPs**, where N = parameters and D = training tokens (2 for the forward pass, 4 for the backward pass, per parameter per token). Divide by what your GPUs actually achieve and you get wall-clock time.
+
+The "actually achieve" part is **MFU (model FLOPs utilization)**: the fraction of the GPU's peak FLOPs you sustain. Good large-scale runs reach 35–55%. A naive single-GPU fine-tune can sit at 10–20%.
+
+<PyRunner
+  title="How long will this training run take?"
+  code={`
+def training_estimate(params_b, tokens_b, gpus, peak_tflops, mfu, price_per_gpu_hour, trainable_frac=1.0):
+    N = params_b * 1e9
+    D = tokens_b * 1e9
+    # LoRA: backward still flows through the frozen model, so it saves less compute than memory.
+    # Rough rule: forward (2) + backward for activations (2) + weight grads only for trainable (2 * frac)
+    flops = (4 + 2 * trainable_frac) * N * D
+    sustained = gpus * peak_tflops * 1e12 * mfu
+    seconds = flops / sustained
+    hours = seconds / 3600
+    return flops, hours, hours * gpus * price_per_gpu_hour
+
+runs = [
+    # name,                       params(B) tokens(B) gpus peakTF  mfu  $/gpu-h  trainable
+    ("LoRA 8B, 50M tok, 1xA100",     8,     0.05,     1,  312, 0.25,  1.6,    0.005),
+    ("Full FT 8B, 1B tok, 8xH100",   8,     1.0,      8,  989, 0.40,  2.5,    1.0),
+    ("Pretrain 1B, 20B tok, 8xH100", 1,     20,       8,  989, 0.40,  2.5,    1.0),
+    ("Pretrain 70B, 1.4T tok",       70,    1400,  1024,  989, 0.40,  2.5,    1.0),
+]
+
+for name, p, t, g, tf, mfu, price, frac in runs:
+    flops, hours, cost = training_estimate(p, t, g, tf, mfu, price, frac)
+    print(f"{name:32s} {flops:9.2e} FLOPs  {hours:9.1f} h  ~{cost:12,.0f} $")
+
+# Chinchilla rule of thumb: compute-optimal pretraining uses ~20 tokens per parameter
+print()
+for p in [1, 8, 70]:
+    print(f"Chinchilla-optimal tokens for {p}B params: ~{20 * p} B tokens")
+`}
+/>
+
+Exercises:
+
+- Llama 3 8B was trained on roughly 15 trillion tokens, far beyond "Chinchilla optimal". Add a row for it. Why would anyone train past the compute-optimal point? (Hint: who pays for inference?)
+- Your LoRA run on one A100 reports 1,800 tokens/s. Back out the MFU it implies. Is it good?

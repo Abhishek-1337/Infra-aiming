@@ -1,0 +1,150 @@
+## Disaggregated prefill and decode
+
+Recall module 06 and the engine you built in module 08: a long prompt's prefill shares the GPU with everyone's decode steps. Chunked prefill limits the damage, but prefill and decode still fight over the same GPU and the same token budget.
+
+**Disaggregation** runs them on different workers:
+
+```text
+           ┌─────────────── prefill pool (compute-bound) ───────────────┐
+request ──►│ run the prompt, produce first token + KV cache              │
+           └──────────────┬──────────────────────────────────────────────┘
+                          │  KV cache: 2 × layers × kv_heads × head_dim × bytes × prompt_tokens
+                          ▼  (NVLink, RDMA, or TCP)
+           ┌─────────────── decode pool (bandwidth-bound) ──────────────┐
+           │ import KV, generate token after token, large batches        │──► stream
+           └─────────────────────────────────────────────────────────────┘
+```
+
+What you gain:
+
+- **Decode latency stops spiking** when long prompts arrive, because decode GPUs never run prefill.
+- **Independent scaling.** RAG with 8k-token prompts and short answers needs mostly prefill capacity. A chat assistant with short prompts and long answers needs mostly decode capacity.
+- **Different hardware and parallelism per phase.** For example: compute-heavy GPUs with TP for prefill, memory-rich GPUs with big batches for decode.
+
+What you pay:
+
+- **KV transfer.** Llama-70B carries ~320 KiB of KV per prompt token. A 4k-token prompt is ~1.3 GB to move before decoding can start, which is fine over RDMA (~30 ms) and painful over TCP.
+- **Complexity.** Two pools, a router that knows about both, KV memory management on both sides, and failure handling when a transfer dies halfway.
+- **Idle capacity** when the mix doesn't match the pool sizes.
+
+Where this lives in real systems (it's moving fast, so check current docs): **DistServe** and **Splitwise** (the papers that made the case), **Mooncake** (Moonshot AI's KV-cache-centric serving, with a distributed KV store), vLLM's **KV connector** interface and NVIDIA **NIXL** for GPU-to-GPU KV transfer, SGLang's PD disaggregation mode, NVIDIA **Dynamo**, and **llm-d** on Kubernetes.
+
+<Project stage="12" title="Disaggregate tinyserve">
+
+You'll split your engine into three processes, all in `tinyserve/disagg/`:
+
+| File | Role |
+|---|---|
+| `prefill_worker.py` | A normal tinyserve engine that stops each sequence after its first token. It **exports** the prompt's KV (`engine.export_kv(seq)`), aborts the sequence to free its blocks, and returns first token + KV as a safetensors blob. |
+| `decode_worker.py` | A normal engine whose requests arrive with KV attached. `engine.import_kv(seq, k, v)` allocates blocks, writes the K/V into them, and queues the sequence as a decode. If memory is short, it falls back to recomputing the prompt locally. |
+| `proxy.py` | OpenAI-compatible front door. It calls prefill, **streams the first token to the client immediately**, forwards the KV to decode, and re-streams the rest. `/stats` shows KV bytes and timings. It can emulate a slower network (`--emulate-gbps`, `--emulate-latency-ms`). |
+| `wire.py` | The transfer format: safetensors (no pickle, so it's safe across machines) with JSON metadata. |
+
+The two engine helpers are the interesting part. Export is a gather; import is the reverse plus a tiny bit of bookkeeping:
+
+```python
+def export_kv(self, seq):
+    idx = torch.tensor(self.kv_cache.slots(seq, 0, seq.num_computed_tokens))
+    k = torch.stack([kc[idx] for kc in self.kv_cache.k])   # [layers, n, kv_heads, head_dim]
+    v = torch.stack([vc[idx] for vc in self.kv_cache.v])
+    return k.cpu(), v.cpu()
+
+def import_kv(self, seq, k, v):
+    n = k.shape[1]                                          # prompt tokens with KV
+    if not self.kv_cache.allocate(seq, n):                  # paged: grab blocks
+        return False
+    idx = torch.tensor(self.kv_cache.slots(seq, 0, n))
+    for layer in range(len(self.kv_cache.k)):
+        self.kv_cache.k[layer][idx] = k[layer]
+        self.kv_cache.v[layer][idx] = v[layer]
+    seq.num_computed_tokens = n        # the scheduler now sees exactly 1 new token: a decode
+    self.add_sequence(seq)
+    return True
+```
+
+Notice that the decode worker can use a **different block size** from the prefill worker, because the KV travels as a flat per-token array. That's a test in `tests/test_disagg.py`, alongside "disaggregated output == colocated output, token for token".
+
+</Project>
+
+<Lab id="distributed-disagg-tinyserve" title="Disaggregated tinyserve: measure the KV transfer and the interference it removes" level="advanced" time="90 min" env="laptop CPU (3 processes); optionally 2 GPUs or 2 machines">
+
+<NoGpu title="Runs on a laptop CPU">
+
+All three processes run on CPU. Give the two workers separate thread pools (`--threads 5` each on a 10-core machine) so they don't fight over cores, and give the colocated baseline a similar total. On a GPU box, put the prefill and decode workers on different GPUs (`CUDA_VISIBLE_DEVICES=0` and `=1`) and the transfer goes through host memory.
+
+</NoGpu>
+
+<Step n={1} title="Predict the KV size">
+
+For SmolLM2-135M (30 layers, 3 KV heads, head_dim 64, float32 on CPU), how many bytes of KV per prompt token? How big is the transfer for a 1,500-token prompt? How long would it take over 1 Gb/s?
+
+</Step>
+
+<Step n={2} title="Start the three processes">
+
+```bash
+python -m tinyserve.disagg.prefill_worker --device cpu --threads 5 --port 8101 --max-num-batched-tokens 2048
+python -m tinyserve.disagg.decode_worker  --device cpu --threads 5 --port 8102 --max-num-seqs 16
+python -m tinyserve.disagg.proxy --port 8100 --prefill http://127.0.0.1:8101 --decode http://127.0.0.1:8102
+curl -s localhost:8100/v1/completions -H 'content-type: application/json' \
+  -d '{"prompt":"The capital of France is","max_tokens":20,"temperature":0}'
+curl -s localhost:8100/stats
+```
+
+</Step>
+
+<Step n={3} title="Mixed load: chat users + long prompts">
+
+Run two benchmarks **at the same time** against the proxy: 8 chat users with short prompts and long answers, and 2 users sending 1,500-token prompts with tiny answers.
+
+```bash
+python -m tinyserve.bench --base-url http://127.0.0.1:8100/v1 --model x \
+  --num-prompts 12 --concurrency 2 --input-len 1500 --output-len 4 --json long.json &
+python -m tinyserve.bench --base-url http://127.0.0.1:8100/v1 --model x \
+  --num-prompts 32 --concurrency 8 --input-len 64 --output-len 96 --json chat_mixed.json
+```
+
+Also run the chat benchmark **alone**. Then repeat everything against one colocated `python -m tinyserve.server --device cpu --port 8100 --max-num-batched-tokens 2048`, and once more with `--max-num-batched-tokens 128` (chunked prefill, module 08).
+
+</Step>
+
+<Step n={4} title="Slow down the network">
+
+Restart the proxy with `--emulate-gbps 1 --emulate-latency-ms 1` and rerun the mixed load. Which metric moves: TTFT or the gap between the first and second token? Why?
+
+</Step>
+
+<Hint>
+
+KV per token = 2 × layers × kv_heads × head_dim × bytes = 2 × 30 × 3 × 64 × 4. The proxy streams the first token **before** forwarding the KV, so transfer time shows up after the first token, not in TTFT.
+
+</Hint>
+
+<Solution>
+
+KV per token = 46,080 bytes (45 KiB). `/stats` measured **46,081 bytes per prompt token**: the formula plus a few bytes of safetensors header. A 1,500-token prompt ships ~69 MB, about 0.55 s at 1 Gb/s.
+
+Measured on an Apple M4 CPU (SmolLM2-135M, float32), all four setups run back to back. "Chat" means 8 concurrent users, 64-token prompts and 96-token answers. "Long" means 2 concurrent users sending 1,500-token prompts.
+
+| Setup | Chat alone: tok/s, ITL p95 | Chat during long prompts: tok/s | ITL p95 / p99 | Long-prompt TTFT p50 |
+|---|---|---|---|---|
+| Colocated, budget 2048 (no chunking) | 153, 99 ms | 52 | 145 / **4,020 ms** | 4.4 s |
+| Colocated, budget 128 (chunked prefill) | 273, 31 ms | 64 | 427 / 465 ms | 6.1 s |
+| Disaggregated (5 + 5 threads) | 166, 55 ms | **77** | 308 / **422 ms** | **2.5 s** |
+| Disaggregated over emulated 1 Gb/s + 1 ms | 185, 69 ms | 73 | 266 / 363 ms | 1.9 s |
+
+<Callout type="warn" title="These are noisy numbers">
+They came from a laptop that was busy with other work (load average 4–7), and a first round gave chat-alone throughput anywhere from 115 to 250 tok/s for the same setups. Only differences of **several times** are trustworthy here. Run each setup at least twice and treat small gaps as noise. That's a good habit on shared GPU nodes too.
+</Callout>
+
+What held up in both rounds:
+
+- **Without chunking, a long prompt freezes everyone.** Chat's worst inter-token gap is ~4 s: one 1,500-token prefill landed in the same step as the decodes. That happened in both rounds (3.9 s and 4.0 s).
+- **Disaggregation removes the freeze.** Chat's p99 gap drops to ~0.2–0.4 s, and mixed-load throughput goes up. Long prompts also get their first token sooner, because they no longer queue behind decode steps.
+- **Chunked prefill is the cheap fix inside one engine.** It closes most of the gap (p99 465 ms) with no KV transfer and no second process. It pays for it by making long prompts wait longer (TTFT 6.1 s), because each now trickles through in 128-token chunks. Try the experiment yourself before reaching for disaggregation.
+- **Disaggregation isn't free.** The decode side only has half the cores, the prefill worker sits idle between long prompts, and every request pays a KV handoff (mean **157 ms** on localhost, measured from sending the KV to the first decode token. Of that, the import itself is ~7 ms; the rest is the transfer, deserialization and one decode step).
+- **The slow network** added ~100 ms per request (12 MB average at 1 Gb/s) to the handoff (254 vs 157 ms) but **not to TTFT**, because the first token was already streamed. Real systems hide the transfer by sending each layer's KV as soon as it's computed, over RDMA.
+
+</Solution>
+
+</Lab>

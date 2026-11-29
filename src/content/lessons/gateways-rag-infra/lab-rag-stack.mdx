@@ -1,0 +1,118 @@
+<Lab id="gateways-rag-infra-rag" title="Self-hosted RAG stack: TEI + Qdrant + your LLM" level="intermediate" time="60–90 min" env="Docker, Python, 4 GB free RAM. CPU is fine; the LLM can be Ollama or vLLM via your gateway">
+
+<Step n={1} title="Start the embedding server and the vector DB">
+
+```bash
+# Embeddings: check the TEI README for the latest CPU/GPU image tags
+docker run -d --name tei -p 8080:80 \
+  ghcr.io/huggingface/text-embeddings-inference:cpu-1.5 \
+  --model-id BAAI/bge-small-en-v1.5
+
+docker run -d --name qdrant -p 6333:6333 qdrant/qdrant
+
+curl localhost:8080/embed -X POST -H "Content-Type: application/json" \
+  -d '{"inputs": ["hello world"]}' | head -c 200
+```
+
+</Step>
+
+<Step n={2} title="Ingest some documents">
+
+```python
+# pip install qdrant-client requests
+import glob, requests
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, VectorParams, PointStruct
+
+def embed(texts):
+    return requests.post("http://localhost:8080/embed", json={"inputs": texts}).json()
+
+def chunks(text, size=800, overlap=100):
+    for i in range(0, len(text), size - overlap):
+        yield text[i:i + size]
+
+qc = QdrantClient("localhost", port=6333)
+qc.recreate_collection("docs", vectors_config=VectorParams(size=384, distance=Distance.COSINE))
+
+points, pid = [], 0
+for path in glob.glob("docs/*.md"):     # e.g. clone some project's docs folder
+    for c in chunks(open(path).read()):
+        points.append((pid, c, path)); pid += 1
+
+for i in range(0, len(points), 32):
+    batch = points[i:i + 32]
+    vecs = embed([c for _, c, _ in batch])
+    qc.upsert("docs", [PointStruct(id=p, vector=v, payload={"text": c, "source": s})
+                       for (p, c, s), v in zip(batch, vecs)])
+print("indexed", len(points), "chunks")
+```
+
+</Step>
+
+<Step n={3} title="Query, then generate through the gateway">
+
+```python
+from openai import OpenAI
+llm = OpenAI(base_url="http://localhost:4000/v1", api_key="sk-local-admin-change-me")
+
+q = "How do I configure X?"
+hits = qc.search("docs", query_vector=embed([q])[0], limit=4)
+context = "\n\n".join(h.payload["text"] for h in hits)
+resp = llm.chat.completions.create(model="chat-small", messages=[
+    {"role": "system", "content": "Answer only from the context. Cite sources."},
+    {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {q}"}])
+print(resp.choices[0].message.content)
+```
+
+</Step>
+
+<Step n={4} title="Measure the infra">
+
+Time each stage separately: embedding the query, vector search, and LLM TTFT. Then ingest 10× more data and measure again. Which part grows?
+
+</Step>
+
+<Hint>
+Newer qdrant-client versions prefer `query_points` over `search` and may warn about `recreate_collection`; both still work for this lab. If ingest is slow on CPU, batch more texts per `/embed` call and check TEI's max batch settings in its startup log.
+</Hint>
+
+<Solution>
+
+Typical CPU numbers: query embedding a few to tens of ms, Qdrant search ~1–5 ms for tens of thousands of vectors, and LLM TTFT dominating everything (hundreds of ms+). Growing the data 10× barely changes search latency (that's what the HNSW index is for) but increases ingest time linearly, which is dominated by embedding. Lessons: embedding throughput is the ingest bottleneck (put TEI on a GPU for big corpora), retrieval adds little latency if the index fits in memory, and stuffing more chunks into the prompt makes **prefill** (and TTFT) grow.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 16" title="tinyserve behind the gateway">
+
+To LiteLLM, your engine is just another OpenAI-compatible backend. Add it to the `config.yaml` from lab 1, next to Ollama:
+
+```yaml
+model_list:
+  - model_name: chat-tiny
+    litellm_params:
+      model: openai/HuggingFaceTB/SmolLM2-135M-Instruct   # "openai/" = speak the OpenAI API to api_base
+      api_base: http://host.docker.internal:8001/v1
+      api_key: os.environ/TINYSERVE_API_KEY             # matches tinyserve --api-key (module 18)
+  - model_name: chat-tiny
+    litellm_params:                                      # same name twice = load-balance across both
+      model: ollama/llama3.2:1b
+      api_base: http://host.docker.internal:11434
+
+router_settings:
+  routing_strategy: least-busy
+```
+
+```bash
+TINYSERVE_API_KEY=dev-key python -m tinyserve.server --port 8001 --host 0.0.0.0 \
+  --model HuggingFaceTB/SmolLM2-135M-Instruct --api-key dev-key
+```
+
+Experiments:
+
+1. **Gateway overhead.** Run `python -m tinyserve.bench` against tinyserve directly, then through the gateway (`--base-url http://localhost:4000/v1 --model chat-tiny --api-key <your LiteLLM key>`) at concurrency 1 and 16. How many milliseconds of TTFT does the hop add? Is it constant, or does it grow with load?
+2. **Failover.** Stop tinyserve mid-benchmark. Do requests drain to Ollama? How many fail before the gateway marks the backend unhealthy, and what's the setting that controls that?
+3. **Two tenants.** Give two LiteLLM virtual keys different token-per-minute budgets and hammer with both. Notice that the gateway enforces fairness *before* the engine sees anything. In module 10 you built fairness *inside* the engine. Which layer would you trust for a paying customer, and why?
+
+</Project>

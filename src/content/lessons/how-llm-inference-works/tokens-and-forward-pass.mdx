@@ -1,0 +1,37 @@
+## The whole thing in 30 seconds
+
+An LLM is a function: give it a list of token IDs, it returns a probability for every possible next token. To generate text you call it in a loop:
+
+```text
+tokens = tokenize("The capital of France is")
+repeat:
+    probs  = model(tokens)          # one forward pass
+    next   = sample(probs[-1])      # pick a token
+    tokens = tokens + [next]
+    stream(next) to the user
+until next == END or hit max_tokens
+```
+
+Everything in this module, and most of inference infra, is about making that loop cheap: fitting more of them on one GPU, and running each iteration faster.
+
+## Tokens: the unit of everything
+
+Models don't see characters or words. A **tokenizer** (usually BPE) splits text into sub-word pieces from a fixed vocabulary of ~32k–256k entries.
+
+- English averages **~4 characters, or ~0.75 words, per token**. Code and non-English languages often use more tokens per word.
+- Prices, rate limits, context windows and throughput are all measured in tokens.
+- Each model has its own tokenizer. "1,000 tokens" for Llama and for Qwen are not the same text.
+
+Chat models also wrap messages in a **chat template**: special tokens like `<|start_header_id|>user<|end_header_id|>` that mark roles. Serving engines apply it for you from `tokenizer_config.json`. Getting the template wrong is a classic cause of "the self-hosted model is dumber than the API".
+
+## One forward pass
+
+For a decoder-only transformer (Llama, Qwen, Mistral, Gemma...):
+
+1. **Embed** each token ID into a vector of size `hidden` (e.g. 4096).
+2. Pass through **N identical layers** (e.g. 32). Each layer has:
+   - **Attention**: each token builds a *query*, *key* and *value* vector. A token's query is compared with the keys of all earlier tokens to decide which values to mix in.
+   - **MLP**: two or three big matrix multiplies applied to each token independently. Most of the parameters live here.
+3. **Unembed** the last vector into a score for each vocabulary entry (the "logits").
+
+Rule of thumb: a forward pass costs about **2 × parameters FLOPs per token**. An 8B model does ~16 GFLOPs per token.

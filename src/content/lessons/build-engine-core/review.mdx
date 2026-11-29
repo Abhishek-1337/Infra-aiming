@@ -1,0 +1,57 @@
+<Curiosity>
+
+- Your engine and vLLM both compute the same math. List three places where yours does work vLLM doesn't. (Look at what happens to K/V in every layer of every step.)
+- On a GPU, why might batch 16 be *barely slower per step* than batch 1, while on your CPU it's clearly slower? Use the roofline numbers from module 02.
+- What happens to TTFT for a newcomer if 15 sequences are decoding and its prompt has 2,000 tokens? Where should it go in the batch? (Module 08 answers this with chunked prefill.)
+- `temperature=0` is deterministic in your engine. Is it in vLLM under load? Search for "batch invariance".
+
+</Curiosity>
+
+<Notebook id="build-engine-core-notes" prompt="Your stage 0/1/2 numbers, your concurrency table, and one surprise:" />
+
+<Quiz
+  id="build-engine-core"
+  questions={[
+    {
+      q: "Why does the naive generate loop get slower with every token?",
+      options: ["The model gets bigger", "It recomputes attention, K and V for the entire sequence at every step", "The tokenizer slows down", "Python's garbage collector"],
+      answer: 1,
+      explain: "Without a KV cache, token n reprocesses all n previous tokens, so the total cost is quadratic."
+    },
+    {
+      q: "What is the key scheduling change from static to continuous batching?",
+      options: ["Bigger batches", "Scheduling at every decode step, so finished requests leave and new ones join immediately", "Using FP8", "Sorting prompts by length"],
+      answer: 1,
+      explain: "Iteration-level scheduling (Orca) removes the 'wait for the longest request' waste."
+    },
+    {
+      q: "Why pack all new tokens into one flat [T] tensor instead of padding to [B, L]?",
+      options: ["PyTorch requires it", "A newcomer may bring 500 prompt tokens while others bring 1; padding would waste most of the compute", "It uses less KV memory", "It makes sampling faster"],
+      answer: 1,
+      explain: "Linear layers don't care about sequence boundaries; only attention needs metadata."
+    },
+    {
+      q: "Why must the engine loop run outside the asyncio event loop?",
+      options: ["Threads are faster", "A step blocks for milliseconds or more; on the event loop it would freeze every client's stream and new connections", "FastAPI forbids PyTorch", "To use more GPUs"],
+      answer: 1,
+      explain: "Keep the event loop for I/O; do compute in a dedicated thread (or process) and hand results back thread-safely."
+    },
+    {
+      q: "What is the right first test for a new engine?",
+      options: ["Throughput at concurrency 64", "Greedy output equals a reference implementation token for token", "Memory usage", "p99 latency"],
+      answer: 1,
+      explain: "Speed numbers from an incorrect engine are meaningless. Keep the correctness test running forever."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI '22)", url: "https://www.usenix.org/conference/osdi22/presentation/yu", type: "paper", note: "Iteration-level scheduling and selective batching: what you just built." },
+    { title: "nano-vllm", url: "https://github.com/GeeeekExplorer/nano-vllm", type: "repo", note: "A compact vLLM-style engine. Read its scheduler and model runner next to yours." },
+    { title: "Andrej Karpathy: Let's reproduce GPT-2 / nanoGPT", url: "https://github.com/karpathy/nanoGPT", type: "repo", note: "If the forward pass still feels like magic, build one from the training side." },
+    { title: "Hugging Face: Llama model implementation", url: "https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py", type: "repo", note: "The reference you test against. Compare RoPE and GQA line by line." },
+    { title: "Anyscale: How continuous batching enables 23x throughput in LLM inference", url: "https://www.anyscale.com/blog/continuous-batching-llm-inference", type: "blog", note: "The classic explainer with benchmarks." },
+    { title: "Server-sent events (MDN)", url: "https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events", type: "docs", note: "The streaming wire format every OpenAI-compatible server uses." }
+  ]}
+/>

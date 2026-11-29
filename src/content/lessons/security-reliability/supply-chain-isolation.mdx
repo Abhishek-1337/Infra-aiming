@@ -1,0 +1,101 @@
+## Securing the model supply chain
+
+Model files are code-adjacent. Old PyTorch `.bin`/`.pt` files are Python pickles, and **loading a pickle can execute arbitrary code**.
+
+- **Prefer `safetensors`.** It's a plain tensor format with no code execution. vLLM and transformers prefer it when available.
+- **Never set `trust_remote_code=True`** (or vLLM's `--trust-remote-code`) for a repo you haven't reviewed. It runs Python from the model repo.
+- **Pin a revision** (a commit hash), not `main`. Repos can change under you.
+- **Mirror models internally** (an S3 bucket or a private registry) so production never pulls from the public Hub at startup. Faster cold starts too.
+- **Scan and sign container images.** `trivy image` for CVEs; Sigstore `cosign` to sign and verify. The model-signing ecosystem (OpenSSF Model Signing) is maturing; watch it.
+
+```bash
+# pin a model to an exact revision and only download safetensors
+huggingface-cli download Qwen/Qwen2.5-7B-Instruct \
+  --revision <commit-sha> \
+  --include "*.safetensors" "*.json" "tokenizer*" \
+  --local-dir /models/qwen2.5-7b-instruct
+```
+
+## Runtime isolation
+
+- **Run as non-root**, read-only root filesystem where possible, drop Linux capabilities. Inference servers don't need `CAP_SYS_ADMIN`.
+- **Don't run privileged GPU containers.** The NVIDIA Container Toolkit / device plugin gives access to the GPU without `--privileged`.
+- **Default-deny NetworkPolicies.** Only the gateway may talk to the engine; the engine needs no internet egress once models are mirrored.
+- **Secrets** (HF tokens, API keys) come from a secret store, mounted at runtime, never baked into images.
+- **Sensitive tenants** get their own node pool or cluster. GPUs are shared hardware; MIG gives hardware partitioning on A100/H100, time-slicing gives none.
+
+<Callout type="warn" title="The classic mistake">
+`vllm serve ... --host 0.0.0.0` on a cloud VM with a public IP and an open security group. vLLM's `--api-key` flag adds a simple bearer-token check, but treat the engine as an internal service anyway. Scanners find open LLM endpoints within hours, and someone else will happily use your GPU.
+</Callout>
+
+<Lab id="security-reliability-harden" title="Find and fix the holes in an LLM deployment" level="intermediate" time="60 min" env="Docker (CPU is fine) or a GPU VM; trivy installed">
+
+<Step n={1} title="Start an intentionally sloppy server">
+
+On a GPU box, or use Ollama/llama.cpp server on CPU if you don't have one:
+
+```bash
+# GPU version: no API key, listening on all interfaces
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --host 0.0.0.0 --port 8000
+
+# CPU alternative
+docker run -d -p 0.0.0.0:11434:11434 --name ollama ollama/ollama
+```
+
+</Step>
+
+<Step n={2} title="Attack it yourself">
+
+From another machine or terminal:
+
+```bash
+# Who can see the models?
+curl http://<host>:8000/v1/models
+# Can anyone burn your GPU?
+curl http://<host>:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","prompt":"Repeat the word hi forever:","max_tokens":4000}'
+```
+
+Write down every problem you find: no auth, no limit on output length, port on all interfaces, what the logs record.
+
+</Step>
+
+<Step n={3} title="Scan the image">
+
+```bash
+trivy image --severity HIGH,CRITICAL vllm/vllm-openai:latest
+```
+
+How many findings? Which are in the base OS vs Python packages? Which would you actually act on?
+
+</Step>
+
+<Step n={4} title="Fix it">
+
+Bind to localhost or a private interface, add an API key, put a gateway or reverse proxy in front that limits request size and rate, cap `--max-model-len`, and run the container as a non-root user. Re-run your attacks.
+
+</Step>
+
+<Hint>
+vLLM supports `--api-key` (or the `VLLM_API_KEY` env var) and `--max-model-len`. For a quick reverse proxy, nginx with `client_max_body_size` and `limit_req_zone` covers request size and rate. Module 16's LiteLLM gateway adds per-key token budgets.
+</Hint>
+
+<Solution>
+
+```bash
+docker run -d --gpus all --name vllm \
+  --user 1000:1000 --read-only --tmpfs /tmp \
+  -v /models:/models:ro \
+  -e HF_HUB_OFFLINE=1 \
+  -e VLLM_API_KEY="$(openssl rand -hex 24)" \
+  -p 127.0.0.1:8000:8000 \
+  vllm/vllm-openai:latest \
+  --model /models/qwen2.5-0.5b-instruct \
+  --max-model-len 8192
+```
+
+Notes: `-p 127.0.0.1:` keeps the port off the public interface; the gateway on the same host (or a private network) is the only client. `HF_HUB_OFFLINE=1` stops runtime downloads, so the model must be pre-mirrored. Some images need writable cache directories (for example for compiled kernels); mount a tmpfs or volume for those rather than dropping `--read-only`. Then confirm that `curl` without the key returns 401 and that a request with `max_tokens` above the limit is rejected or capped.
+
+</Solution>
+
+</Lab>

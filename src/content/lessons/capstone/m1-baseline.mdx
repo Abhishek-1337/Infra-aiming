@@ -1,0 +1,48 @@
+## Milestones
+
+Work through these in order. Each milestone has acceptance criteria; don't move on until you can show them.
+
+<Lab id="capstone-m1-baseline" title="M1 · Single-model baseline on a GPU VM" level="intermediate" time="2–3 h" env="1 rented GPU VM with Docker + NVIDIA Container Toolkit">
+
+<NoGpu title="Baseline on CPU, or one short free GPU session">
+
+- **CPU:** serve a small GGUF model with `llama-server --api-key dev-key --metrics -np 4` (or the llama.cpp server Docker image bound to `127.0.0.1`). The acceptance criteria translate directly: 401 without the key; llama-server logs its context and KV cache size at startup, so compare that with the VRAM calculator's KV-per-token × context; benchmark 3–4 concurrency levels with locust or k6 using your chosen token lengths.
+- **Free GPU:** on Kaggle or Colab there's no Docker, so `pip install vllm` and run `vllm serve <model> --dtype half --api-key dev-key` in the background. Then run `vllm bench serve` from another cell. Save the JSON. This becomes the "one real number" your projections rest on.
+
+</NoGpu>
+
+
+<Step n={1} title="Pick your models and check they fit">
+
+Use the [VRAM calculator](/learn/how-llm-inference-works) to pick a chat model and context length for your GPU. Write down the predicted KV cache capacity (max tokens) before you start.
+
+</Step>
+
+<Step n={2} title="Serve it with Docker">
+
+```bash
+docker run -d --gpus all --name llm -p 127.0.0.1:8000:8000 \
+  -v ~/models:/models -e VLLM_API_KEY=dev-key \
+  vllm/vllm-openai:latest \
+  --model /models/<your-model> --max-model-len 8192
+```
+
+</Step>
+
+<Step n={3} title="Benchmark it">
+
+Run `vllm bench serve` at 3–4 request rates with your chosen input/output lengths and save the JSON results.
+
+</Step>
+
+**Acceptance criteria**
+
+- `curl` with the key works; without the key you get 401
+- Startup log's KV cache size is within ~20% of your prediction (or you can explain the gap)
+- A table of request rate vs throughput, p95 TTFT, p95 inter-token latency
+
+<Hint>
+vLLM logs the number of GPU KV cache blocks or tokens at startup; search the log for "KV cache". Convert to tokens if it reports blocks (block size is usually 16 tokens).
+</Hint>
+
+</Lab>

@@ -1,0 +1,129 @@
+## Capacity planning: how many replicas?
+
+Cost answers "how much per token". Capacity answers "how many GPUs do I need for this load without breaking the SLO". You need:
+
+- **Peak arrival rate** (requests/s), not the average. Look at the busiest 5 minutes of the busiest day.
+- **Time per request** ≈ TTFT + output tokens × inter-token latency, *at the batch size you'll actually run*.
+- **Concurrency per replica**: how many sequences one replica can run before latency breaks the SLO (from your load test, not `--max-num-seqs`).
+
+Little's Law gives the floor:
+
+```text
+concurrent requests in flight = arrival rate × time per request
+replicas needed ≈ concurrent requests ÷ (concurrency per replica × target utilization)
+```
+
+Example: 5 req/s at peak, 8 s per request → 40 requests in flight. If one replica handles 16 concurrent sequences within SLO and you target 70% utilization: 40 ÷ (16 × 0.7) ≈ 3.6 → **4 replicas**, plus 1 for failures (N+1) = **5**.
+
+<Callout type="tip" title="Predict first">
+In the simulator below, set 5 req/s, 8 s per request, 16 concurrent per replica. Before moving the replica slider, guess: what happens to average latency with **3** replicas versus **4**? Is it a small difference or a cliff?
+</Callout>
+
+<CapacitySim />
+
+The shape to remember: latency is flat for a long time, then hits a **knee** and goes vertical as utilization approaches 100%. Capacity planning is about staying comfortably left of the knee at peak, and autoscaling (module 13) is about moving the knee as load changes.
+
+<Lab id="cost-capacity-plan" title="Write a capacity plan for a made-up product" level="intermediate" time="45 min" env="spreadsheet or the PyRunner above">
+
+You've been asked to self-host a support chatbot. The product team gives you:
+
+- 2 million conversations/month, average 4 turns each
+- Each turn: ~1,800 input tokens (history + retrieved docs), ~250 output tokens
+- Traffic is business-hours heavy: the peak hour carries 3× the average hour
+- SLO: p95 TTFT under 1.5 s, p95 inter-token latency under 50 ms
+- Your benchmark: one replica (1× L40S, Llama 3.1 8B in FP8) meets the SLO up to 2.5 req/s, producing ~700 output tok/s
+
+<Step n={1} title="Compute average and peak request rate">
+
+Requests/month = conversations × turns. Divide by seconds in a month for the average, multiply by 3 for peak.
+
+</Step>
+
+<Step n={2} title="Size for peak with N+1">
+
+Replicas = ceil(peak req/s ÷ per-replica req/s) + 1 spare.
+
+</Step>
+
+<Step n={3} title="Cost it two ways">
+
+(a) Always-on at peak size. (b) Autoscaled: peak size for 10 hours on weekdays, 2 replicas otherwise. Use $0.90/h per L40S.
+
+</Step>
+
+<Hint>
+8M requests/month ÷ 2.63M seconds ≈ 3.0 req/s average. Peak ≈ 9 req/s.
+</Hint>
+
+<Solution>
+
+```text
+requests/month   = 2,000,000 × 4            = 8,000,000
+average rate     = 8,000,000 / (730 × 3600) ≈ 3.04 req/s
+peak rate        = 3 × 3.04                 ≈ 9.1 req/s
+replicas at peak = ceil(9.1 / 2.5) + 1      = 4 + 1 = 5
+
+(a) always-on: 5 × $0.90 × 730               ≈ $3,285 / month
+(b) autoscaled:
+    peak hours: 10 h × 22 weekdays = 220 h at 5 replicas = 1,100 replica-h
+    other hours: 510 h at 2 replicas              = 1,020 replica-h
+    total 2,120 replica-h × $0.90                 ≈ $1,908 / month
+
+output tokens/month = 8M × 250 = 2B → (b) ≈ $0.95 per 1M output tokens
+```
+
+Then ask the uncomfortable questions: is 2 replicas overnight enough (what's the night peak)? How long does a new replica take to become ready? If it's 6 minutes, your autoscaler must scale *before* the morning ramp, not during it.
+
+</Solution>
+
+</Lab>
+
+## Right-sizing checklist
+
+Before buying more GPUs, check these cheaper levers. Each one can be worth 1.5–3×:
+
+- **Quantize** to FP8 or AWQ INT4 (module 05). Often near-zero quality loss for a big speedup and memory win.
+- **Turn on prefix caching** if prompts share a system prompt or documents (module 06).
+- **Use a smaller model** for easy queries and route hard ones elsewhere (module 16).
+- **Cap `max_tokens`**. Unbounded outputs eat capacity and are rarely useful.
+- **Batch offline work.** Nightly jobs can run at 100% utilization on spot GPUs.
+- **Scale down at night**, or to zero for dev endpoints.
+- **Look at your utilization graph.** If the GPUs are at 15% average, you don't have a hardware problem.
+
+<Project stage="module 17" title="What is your engine worth? tinyserve vs vLLM in $/1M tokens">
+
+Same hardware, same model, same SLO, two engines. The difference in cost per token is exactly the value of the engineering in vLLM, and you now know where that engineering went.
+
+1. On one machine (a rented GPU, or a CPU VM if you're on the no-GPU path), run the same sweep against both engines:
+
+   ```bash
+   for c in 1 4 16 32 64; do
+     python -m tinyserve.bench --base-url http://localhost:8001/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+       --num-prompts 200 --concurrency $c --input-len 512 --output-len 128 --json tiny_c$c.json
+     python -m tinyserve.bench --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+       --num-prompts 200 --concurrency $c --input-len 512 --output-len 128 --json vllm_c$c.json
+   done
+   ```
+
+2. For each engine, pick the **highest concurrency that still meets your SLO** (say p95 TTFT under 1 s and p95 ITL under 100 ms). Its `output_throughput` is your *goodput*. Then compute:
+
+   ```bash
+   python - <<'PY'
+   import json, glob
+   PRICE = 0.70  # $/hour for this machine: use your real quote
+   SLO_TTFT, SLO_ITL = 1000, 100  # ms, p95
+   for eng in ("tiny", "vllm"):
+       ok = [json.load(open(f)) for f in glob.glob(f"{eng}_c*.json")]
+       ok = [r for r in ok if r["p95_ttft_ms"] <= SLO_TTFT and r["p95_itl_ms"] <= SLO_ITL]
+       if not ok:
+           print(eng, "never meets the SLO"); continue
+       best = max(r["output_throughput"] for r in ok)
+       print(f"{eng}: goodput {best:.0f} tok/s -> ${PRICE / (best * 3600) * 1e6:.2f} per 1M output tokens")
+   PY
+   ```
+
+For scale: on the reference M4 CPU, tinyserve did ~308 output tok/s at concurrency 16 with SmolLM2-135M. At an illustrative $0.20/hour that's about $0.18 per 1M tokens, but its p95 ITL there (113 ms) would fail a strict SLO. **That's the point of goodput.**
+
+Put both numbers in the `CostCalculator` above. How much traffic would you need before the engineering effort of writing (or tuning) an engine pays for itself? That's the build-vs-buy question in miniature.
+
+</Project>

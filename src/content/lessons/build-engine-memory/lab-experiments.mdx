@@ -1,0 +1,48 @@
+<Lab id="build-engine-memory-experiments" title="Break it: memory pressure, chunk sizes, shared prefixes" level="intermediate" time="60–90 min" env="the engine from the previous lab">
+
+<Step n={1} title="Contiguous vs paged at equal memory">
+
+Give both the same memory and bench at concurrency 16:
+
+```bash
+python -m tinyserve.server --kv-cache contiguous --max-num-seqs 4 --max-model-len 2048 --port 8000
+python -m tinyserve.server --num-kv-blocks 512 --block-size 16 --port 8000   # 512 × 16 = 4 × 2048
+python -m tinyserve.bench --num-prompts 64 --concurrency 16 --input-len 128 --output-len 64
+```
+
+</Step>
+
+<Step n={2} title="Force preemption">
+
+Restart with `--num-kv-blocks 40` and run the same bench. Then `curl localhost:8000/health` for the preemption count. Predict TTFT and throughput first.
+
+</Step>
+
+<Step n={3} title="Chunked prefill">
+
+Long prompts, mixed traffic. Compare `--max-num-batched-tokens 512` and `32` with `--input-len 512 --output-len 64 --concurrency 8`. Look at **ITL p95**, not the mean.
+
+</Step>
+
+<Step n={4} title="Prefix caching">
+
+`--shared-prefix-len 600 --input-len 32 --output-len 16 --concurrency 4`, with and without `--enable-prefix-caching`. Then try `--block-size 64`. Do hits go up or down? Why?
+
+</Step>
+
+<Solution>
+
+M4 CPU reference numbers (from `tinyserve/RESULTS.md`):
+
+| Experiment | Result |
+|---|---|
+| Contiguous 4×2048 vs paged 512×16 | 148 vs 326 tok/s; TTFT p50 5,153 vs 307 ms |
+| Paged, 40 blocks | 30 preemptions; 135 tok/s; TTFT p50 5,558 ms |
+| Budget 512 vs 32 (512-word prompts) | ITL p95 394 vs 52 ms; TTFT p50 1,164 vs 3,842 ms |
+| Prefix caching off vs on | TTFT p50 813 vs 103 ms; 2.1 vs 5.9 req/s |
+
+Larger blocks mean fewer hits for prefixes that aren't block-aligned: only *full* blocks are shareable, so up to `block_size − 1` tokens of every shared prefix are recomputed.
+
+</Solution>
+
+</Lab>

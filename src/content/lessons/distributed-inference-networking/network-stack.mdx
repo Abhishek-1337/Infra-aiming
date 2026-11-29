@@ -1,0 +1,47 @@
+## Why leave the box at all?
+
+Module 11 kept everything inside one machine, where GPUs talk over NVLink at hundreds of GB/s. You leave that comfort zone for three reasons:
+
+1. **The model doesn't fit in one node.** DeepSeek-V3/R1-class MoE models (~670B parameters) or Llama 405B in BF16 don't fit in 8× 80 GB.
+2. **Different work wants different machines.** Prefill is compute-bound, decode is bandwidth-bound. Putting them on separate pools of GPUs (**disaggregation**) lets you size and tune each.
+3. **MoE wants many GPUs.** Spreading experts over 16–64+ GPUs (**wide expert parallelism**) gives each GPU fewer experts and larger batches per expert.
+
+All three move data between machines on every request, or even every token. So this module is half distributed systems and half networking.
+
+<KeyIdea>
+Inside a node you have ~450–900 GB/s per GPU (NVLink). Between nodes you have ~25–50 GB/s per GPU, even with the best NICs. That 10–20× cliff decides which parallelism goes where: **tensor parallel inside the node, pipeline / expert / data parallel or disaggregation across nodes.**
+</KeyIdea>
+
+## The network stack, bottom up
+
+| Link | Per-GPU bandwidth (one direction, roughly) | Latency (small message) | Where you meet it |
+|---|---|---|---|
+| NVLink 4 + NVSwitch (H100 HGX) | ~450 GB/s | ~2–5 µs (NCCL) | GPUs in one 8-GPU node |
+| NVLink 5 (B200), NVL72 racks | ~900 GB/s | similar | Blackwell nodes; GB200 NVL72 extends NVLink to a whole rack |
+| PCIe 5.0 x16 | ~50 GB/s practical | ~5–10 µs | GPU ↔ CPU, GPU ↔ NIC, "PCIe" GPU servers |
+| InfiniBand NDR (400 Gb/s per NIC) | ~50 GB/s if 1 NIC per GPU | ~2–5 µs (RDMA) | Training/inference clusters |
+| RoCE v2 (400 GbE with RDMA) | ~50 GB/s if 1 NIC per GPU | a bit higher, needs a tuned lossless network | Cloud GPU clusters, Ethernet-based AI fabrics |
+| Plain TCP over 100 GbE | ~10 GB/s per node, shared | 20–50 µs+ | Ordinary VMs, Kubernetes pod networks |
+
+Bits vs bytes trips everyone up: NICs are sold in **gigabits** per second, GPUs in **gigabytes**. 400 Gb/s = 50 GB/s. An H100 node typically has **8 NICs**, one per GPU, so the node has 8 × 50 = 400 GB/s off-box versus 8 × 450 GB/s of NVLink inside.
+
+### TCP vs RDMA
+
+With TCP, every byte goes GPU → (copy) → CPU memory → kernel network stack → NIC, and the reverse on the other side. CPU cycles, copies and kernel context switches add latency and cap throughput.
+
+**RDMA** (Remote Direct Memory Access) lets the NIC read and write memory on the remote machine directly. There's no kernel on the data path and no CPU copies. **GPUDirect RDMA** goes one step further: the NIC reads and writes **GPU memory** directly over PCIe, so the data never touches host RAM. That's what NCCL uses between nodes on a properly configured cluster.
+
+### InfiniBand vs RoCE v2
+
+Both carry RDMA.
+
+- **InfiniBand** is its own network: its own switches, its own subnet manager, and credit-based flow control, so it's lossless by design. It's the traditional choice for big training clusters.
+- **RoCE v2** is RDMA over regular Ethernet/UDP. It's cheaper and familiar to operate, but RDMA hates packet loss, so it needs priority flow control (PFC) and congestion control (ECN/DCQCN) tuned carefully. Most cloud GPU clusters use RoCE or a vendor variant (AWS EFA uses its own SRD protocol, for example).
+
+### Topology: rails and fat trees
+
+In a **rail-optimized** design, NIC 0 of every node connects to switch 0 ("rail 0"), NIC 1 to switch 1, and so on. Collective traffic between "GPU *i* on node A" and "GPU *i* on node B" then crosses just one switch hop. Above the rails, a **fat-tree** (or a similar topology) gives full bisection bandwidth, so any half of the cluster can talk to the other half at full speed. When you hear "non-blocking fabric", that's what's meant.
+
+<Callout type="warn" title="The most common multi-node performance bug">
+NCCL silently falling back from RDMA to **TCP sockets** because a driver, a kernel module (`nvidia-peermem`), a container device mount or an environment variable is missing. Everything still *works*, just 10× slower. Always check the `NCCL_DEBUG=INFO` log for `NET/IB` (good) versus `NET/Socket` (fallback).
+</Callout>

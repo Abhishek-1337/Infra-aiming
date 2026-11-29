@@ -1,0 +1,58 @@
+<Notebook id="kubernetes-gpus-notes" prompt="Cold start (first vs cached), what broke and why, time from queue growth to new replica Ready:" />
+
+<Curiosity>
+
+- What happens if you request `nvidia.com/gpu: 1` but set `CUDA_VISIBLE_DEVICES=1` in the pod's env? Which GPU does the process see?
+- Enable time-slicing in the GPU Operator (a ConfigMap with `replicas: 4`) and run two vLLM pods on one GPU, each with `--gpu-memory-utilization 0.4`. What happens to latency when both are busy? What happens if one uses 0.9?
+- Kubernetes Services round-robin requests. Why is that a bad fit for LLM servers with prefix caching? (Module 16 comes back to this.)
+- Roll out a new model version with a standard rolling update while under load. Do any requests fail? What would make the rollout zero-downtime?
+
+</Curiosity>
+
+<Quiz
+  id="kubernetes-gpus"
+  questions={[
+    {
+      q: "Which component tells the kubelet how many nvidia.com/gpu a node has?",
+      options: ["The CUDA toolkit", "The NVIDIA device plugin", "kube-proxy", "The Hugging Face CLI"],
+      answer: 1,
+      explain: "The device plugin advertises GPUs as an extended resource and maps allocated GPUs into containers."
+    },
+    {
+      q: "A vLLM pod restarts in a loop while downloading a large model. Most likely fix?",
+      options: ["Increase replicas", "Add a startupProbe with a long enough failure budget so liveness doesn't kill it during load", "Remove the Service", "Use a smaller node"],
+      answer: 1,
+      explain: "Liveness probes fire before the server is up. startupProbe holds them off until the model loads."
+    },
+    {
+      q: "Why is CPU utilization a poor autoscaling signal for LLM servers?",
+      options: ["CPU metrics aren't available in Kubernetes", "The work happens on the GPU; CPU stays low whether the server is idle or overloaded", "HPA can't read CPU", "It's too expensive to collect"],
+      answer: 1,
+      explain: "Scale on queue depth, running batch size, KV usage or latency instead."
+    },
+    {
+      q: "Your GPU replica takes 5 minutes to become ready. What does that imply for the autoscaler target?",
+      options: ["Target 100% utilization to save money", "Target lower utilization (more headroom) so existing replicas absorb spikes while new ones start", "Disable autoscaling", "It doesn't matter"],
+      answer: 1,
+      explain: "Slow cold starts mean you need spare capacity to survive the gap."
+    },
+    {
+      q: "Which sharing method gives hardware isolation of memory and compute on an H100?",
+      options: ["Time-slicing", "MIG", "Running two containers without limits", "CUDA_VISIBLE_DEVICES"],
+      answer: 1,
+      explain: "MIG partitions the GPU into isolated instances. Time-slicing shares memory with no isolation."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "NVIDIA GPU Operator documentation", url: "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/index.html", type: "docs", note: "Install, MIG, time-slicing, upgrades." },
+    { title: "Kubernetes: Schedule GPUs", url: "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/", type: "docs", note: "The official basics of device plugins and GPU resources." },
+    { title: "vLLM: Deploying with Kubernetes", url: "https://docs.vllm.ai/en/latest/deployment/k8s.html", type: "docs", note: "Reference manifests and Helm/production-stack options." },
+    { title: "KEDA Prometheus scaler", url: "https://keda.sh/docs/latest/scalers/prometheus/", type: "docs", note: "Autoscale on any PromQL query." },
+    { title: "KServe", url: "https://kserve.github.io/website/", type: "docs", note: "Model-serving CRDs with LLM runtimes." },
+    { title: "llm-d", url: "https://github.com/llm-d/llm-d", type: "repo", note: "Kubernetes-native distributed LLM inference, where the field is heading." },
+    { title: "Gateway API Inference Extension", url: "https://gateway-api-inference-extension.sigs.k8s.io/", type: "docs", note: "Model- and load-aware routing inside Kubernetes." }
+  ]}
+/>

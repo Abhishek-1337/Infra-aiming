@@ -1,0 +1,34 @@
+<Lab id="capstone-m5-load-autoscale" title="M5 · Load test and autoscaling" level="advanced" time="3–4 h" env="k6/locust or vllm bench; KEDA or HPA with custom metrics; ideally 2 GPUs (one node with 2 GPUs or two nodes)">
+
+<NoGpu title="Autoscaling against fake GPUs and a simulator">
+
+Set the fake `nvidia.com/gpu` capacity to 2. Run the chat Deployment on llm-d-inference-sim with a realistic TTFT and inter-token latency and a low max concurrency, so it saturates at a predictable rate you can compare with CapacitySim. KEDA scales on `vllm:num_requests_waiting` just as it would on GPUs. Add a startup delay to the pod (an init container that runs `sleep 90`) to mimic model loading, so your scale-out timeline looks like a GPU's. Then drop the fake capacity to 1 to reproduce the "replica stuck in Pending" criterion.
+
+</NoGpu>
+
+
+<Step n={1} title="Find the knee">
+
+Ramp load in steps through the gateway until the SLO breaks. Record goodput (highest rate that meets the SLO).
+
+</Step>
+
+<Step n={2} title="Autoscale on the right signal">
+
+Scale the chat Deployment on queue depth (`vllm:num_requests_waiting`) or running requests, not on CPU. With KEDA's Prometheus scaler this is a short `ScaledObject`.
+
+</Step>
+
+<Step n={3} title="Test a ramp">
+
+Run a load that doubles over 5 minutes. Record how long scale-out takes end to end (trigger, pod scheduled, model loaded, Ready) and what latency did meanwhile.
+
+</Step>
+
+**Acceptance criteria**
+
+- Latency-vs-load chart with the knee marked, compared with your [CapacitySim](/learn/cost-capacity) prediction
+- Autoscaling event observed, with a timeline of scale-out latency
+- If you only have 1 GPU: show the second replica stuck in `Pending` and explain what would happen with more capacity
+
+</Lab>

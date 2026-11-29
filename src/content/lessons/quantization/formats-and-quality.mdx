@@ -1,0 +1,63 @@
+## The methods you'll meet
+
+| Method | What it does | Typical use | Where |
+|---|---|---|---|
+| **RTN** (round to nearest) | The baseline above | Quick FP8/INT8 | Everywhere |
+| **FP8** (E4M3) | 8-bit float with per-tensor or per-channel scales | Default "almost free" quantization on H100/L40S | vLLM `--quantization fp8`, TensorRT-LLM |
+| **GPTQ** | Quantizes weights one column at a time, adjusting the rest to compensate the error, using calibration data | 4-bit and 8-bit weight-only | vLLM, TGI, transformers |
+| **AWQ** | Finds the ~1% of weight channels that matter most (via activation magnitudes) and protects them with scaling | 4-bit weight-only, robust | vLLM, transformers |
+| **SmoothQuant** | Moves outlier difficulty from activations into weights so both can be INT8 | W8A8 | vLLM via llm-compressor |
+| **GGUF K-quants** (`Q4_K_M`, `Q5_K_M`, `Q8_0`...) | Block-wise quantization with mixed precision per tensor type | llama.cpp, Ollama, CPU and Macs | llama.cpp |
+| **bitsandbytes NF4** | 4-bit "normal float" data type | QLoRA fine-tuning (module 19) | transformers / PEFT |
+
+Decoding GGUF names: `Q4_K_M` = ~4-bit, K-quant scheme, **M**edium mix (some tensors kept at higher precision). `Q8_0` ≈ 8.5 bits/weight, nearly lossless. `Q2_K` = tiny and noticeably worse. Popular community default: `Q4_K_M`.
+
+### Which format for which runtime?
+
+- **vLLM / SGLang on NVIDIA**: FP8 if your GPU supports it; otherwise AWQ or GPTQ 4-bit (often published as `*-AWQ` or `*-GPTQ-Int4` repos); `compressed-tensors` checkpoints from llm-compressor.
+- **llama.cpp / Ollama**: GGUF.
+- **Apple MLX**: MLX's own 4/8-bit formats.
+
+<PyRunner
+  title="Exercise: does quantization error survive a matmul?"
+  packages={["numpy"]}
+  code={`import numpy as np
+np.random.seed(0)
+d_in, d_out = 1024, 1024
+W = np.random.randn(d_out, d_in).astype(np.float32) * 0.02
+# add a few outlier input channels, like real LLMs have
+W[:, :4] *= 25
+x = np.random.randn(d_in).astype(np.float32)
+
+def quant(W, bits, group=None):
+    qmax = 2 ** (bits - 1) - 1
+    if group is None:                         # per-tensor
+        s = np.abs(W).max() / qmax
+        return np.clip(np.round(W / s), -qmax - 1, qmax) * s
+    Wg = W.reshape(W.shape[0], -1, group)     # per-group along the input dim
+    s = np.abs(Wg).max(axis=2, keepdims=True) / qmax
+    s[s == 0] = 1e-12
+    return (np.clip(np.round(Wg / s), -qmax - 1, qmax) * s).reshape(W.shape)
+
+y = W @ x
+for bits in [8, 4, 3]:
+    for group in [None, 128, 32]:
+        Wq = quant(W, bits, group)
+        err = np.linalg.norm(Wq @ x - y) / np.linalg.norm(y)
+        extra = 0 if group is None else 16 / group
+        print(f"{bits}-bit group={str(group):>4}  bits/weight={bits+extra:5.2f}  relative output error={err:.4f}")
+
+# Things to try:
+# 1. Remove the outlier line (W[:, :4] *= 25). How much does per-tensor improve?
+# 2. AWQ's idea: scale up important input channels before quantizing and
+#    scale x down to compensate. Implement it for the 4 outlier channels.
+`}
+/>
+
+## Measuring quality: don't trust vibes
+
+Ten chat messages that "look fine" tell you nothing. Use:
+
+- **Perplexity** on a fixed text (e.g. WikiText-2). Cheap and good for comparing quantizations *of the same model*. Lower is better.
+- **Task benchmarks** with `lm-evaluation-harness`: GSM8K (math), MMLU (knowledge), HumanEval (code). Quantization often hurts math and code first.
+- **Your own eval set**: 50–200 real prompts from your use case, graded by tests or an LLM judge. This is the one that actually matters.

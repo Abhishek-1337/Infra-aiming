@@ -1,0 +1,53 @@
+## Why an inference person should care about training
+
+Most AI infra jobs touch training sooner or later: a team wants to fine-tune on support tickets, a research group needs a cluster, someone asks why the "small" fine-tune OOMs on an 80 GB GPU. You don't need to be an ML researcher. You need to know **where the memory goes, where the time goes, and what breaks at scale**.
+
+This module has two halves:
+
+1. **Fine-tuning on one GPU** with LoRA/QLoRA, then serving the result with the vLLM setup you already have.
+2. **The infrastructure of training at scale**: sharding, checkpointing, schedulers, storage and failures.
+
+## Inference memory vs training memory
+
+For inference you need the weights plus the KV cache. Training needs much more, because for every *trainable* parameter you also store a gradient and optimizer state, and you keep activations from the forward pass around for the backward pass.
+
+With mixed-precision AdamW, the usual accounting per trainable parameter:
+
+| What | Bytes per parameter | Why |
+|---|---|---|
+| BF16 weights | 2 | used in forward/backward |
+| BF16 gradients | 2 | one per weight |
+| FP32 master weights | 4 | small updates get lost in BF16 |
+| Adam first moment (m) | 4 | running mean of gradients |
+| Adam second moment (v) | 4 | running mean of squared gradients |
+| **Total** | **~16** | before activations |
+
+So a full fine-tune of an 8B model needs about **8B × 16 = 128 GB** before a single activation. That doesn't fit on one 80 GB GPU. Inference of the same model in BF16 needs ~16 GB.
+
+<KeyIdea>
+Training memory ≈ **16 bytes × trainable parameters** + activations. Every trick in this module (LoRA, QLoRA, ZeRO/FSDP, checkpointing) attacks one of those two terms.
+</KeyIdea>
+
+## LoRA and QLoRA in one picture
+
+**LoRA** freezes the original weights and learns a small low-rank update for selected matrices: instead of updating a 4096×4096 matrix W, you learn A (4096×r) and B (r×4096) and use W + B·A. With r = 16, that's 131k trainable numbers instead of 16.8M, under 1%.
+
+- Frozen base weights: 2 bytes/param (BF16), no gradients, no optimizer state.
+- Trainable LoRA weights: 16 bytes/param, but there are very few of them.
+- Activations: still there, and often the biggest remaining term.
+
+**QLoRA** goes further: the frozen base is stored in 4-bit (NF4), dequantized on the fly during compute. An 8B model's base drops from ~16 GB to ~5 GB, which is why people fine-tune 7–8B models on a single 24 GB consumer GPU, and small models on a free T4.
+
+The result of a LoRA fine-tune is an **adapter**: a few tens of MB that sits next to the base model. Inference engines can load many adapters on one base model and pick one per request (multi-LoRA serving), which is a huge infra win.
+
+<Callout type="tip" title="Predict first">
+Before touching the calculator: how much GPU memory does a **full** fine-tune of Llama 3.1 8B need with sequence length 2048 and micro-batch 2? And with **QLoRA** at rank 16? Write both numbers down.
+</Callout>
+
+<TrainingMemoryCalc />
+
+Things to try:
+
+- Turn activation checkpointing off. Which term explodes, and how does it depend on sequence length?
+- Full fine-tune on 8× A100 80GB: compare ZeRO-0 (plain DDP), ZeRO-2 and ZeRO-3. Which stage first makes it fit?
+- QLoRA on an RTX 4090: what's the longest sequence length that fits for an 8B model?

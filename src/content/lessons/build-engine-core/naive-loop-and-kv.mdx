@@ -1,0 +1,71 @@
+## What you'll build
+
+In modules 03–06 you *used* inference engines. Now you write one. By the end of this module, **tinyserve** will:
+
+- load real model weights into a forward pass you wrote yourself (no `transformers` model code)
+- keep a KV cache, so each new token costs about the same no matter how long the text is
+- run many requests in one forward pass, with requests joining and leaving at every step (**continuous batching**)
+- stream tokens to many concurrent HTTP clients through an OpenAI-compatible API
+- come with a load generator that measures TTFT, inter-token latency and throughput, against tinyserve *or* vLLM
+
+Module 08 then replaces the simple KV cache with a paged one, plus preemption, chunked prefill and prefix caching.
+
+<KeyIdea>
+An inference engine is a loop: **pick who runs → run one forward pass for all of them → hand out tokens → repeat.** Everything clever in vLLM lives in "pick who runs" and in how the KV cache memory is managed.
+</KeyIdea>
+
+The [project page](/project) has the full design and the file layout. The reference implementation is in `tinyserve/` in this guide's repository. Every number below was measured with it on an Apple M4 laptop **CPU** with `HuggingFaceTB/SmolLM2-135M-Instruct` in float32 (labelled "M4 CPU"). Yours will differ, and the *shape* of each result is what matters.
+
+<Project stage="setup" title="Create your repo">
+
+```bash
+mkdir tinyserve && cd tinyserve && git init
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install torch safetensors huggingface_hub transformers fastapi uvicorn httpx numpy pytest
+mkdir -p tinyserve/stages tests && touch tinyserve/__init__.py tinyserve/stages/__init__.py
+```
+
+Use `transformers` only for the **tokenizer** and the chat template, plus as the reference in your tests. The model code is yours.
+
+On Colab or Kaggle the same commands work without `uv`: `pip install ...`, and the device becomes `cuda` (T4, float16).
+
+</Project>
+
+## Step 1: the naive loop
+
+The simplest possible generator: feed the whole sequence in, take the last position's logits, append the argmax, repeat.
+
+```python
+tokens = torch.tensor([prompt_ids])
+for _ in range(max_tokens):
+    logits, _ = model.forward_simple(tokens)      # the ENTIRE sequence, every time
+    nxt = logits[0, -1].argmax()
+    tokens = torch.cat([tokens, nxt.view(1, 1)], dim=1)
+```
+
+It's correct, and it's quadratic: token *n* re-processes all *n* previous tokens.
+
+**M4 CPU, 256 new tokens:** 13.2 s in total. Per-token time climbs from about 20 ms to 89 ms as the sequence grows.
+
+## Step 2: add a KV cache
+
+In every layer, attention needs the keys and values of *all previous tokens*. They never change once computed, so store them:
+
+```python
+logits, past = model.forward_simple(prompt)           # prefill: whole prompt once, fills past
+out = [int(logits[0, -1].argmax())]
+for _ in range(max_tokens - 1):
+    x = torch.tensor([[out[-1]]])                      # ONE new token
+    logits, past = model.forward_simple(x, past=past)  # attends to cached K/V, appends its own
+    out.append(int(logits[0, -1].argmax()))
+```
+
+Inside the attention layer, the only change is two `torch.cat`s:
+
+```python
+if past is not None:
+    k = torch.cat([past[0], k], dim=2)   # [B, kv_heads, cached + new, head_dim]
+    v = torch.cat([past[1], v], dim=2)
+```
+
+**M4 CPU, 256 tokens:** a flat 11.7 ms per token, about 3.0 s in total (**4.4× faster** than step 1). The script also prints the cache size: **45.0 KiB per token**. Check it against the module 03 formula: 2 (K and V) × 30 layers × 3 KV heads × 64 head dim × 4 bytes = 46,080 bytes. The formula on paper matches the bytes in RAM.

@@ -1,0 +1,39 @@
+## The roofline: memory-bound or compute-bound?
+
+Every operation reads some bytes and does some FLOPs. Its **arithmetic intensity** is
+
+```text
+arithmetic intensity = FLOPs / bytes moved
+```
+
+A GPU can do `peak_flops / bandwidth` FLOPs for every byte it reads. That's the **ridge point** (the last column above). For an H100 it's about 295.
+
+- If your operation's intensity is **below** the ridge, you're waiting on memory: **memory-bound**. Faster math won't help, more bandwidth will.
+- If it's **above**, you're waiting on the math units: **compute-bound**.
+
+### Example: a matrix-vector product (LLM decode)
+
+Generating one token for one user multiplies each weight matrix by a single vector. For a `d × d` matrix in BF16:
+
+- bytes: `2·d²` (read every weight once)
+- FLOPs: `2·d²` (one multiply and one add per weight)
+- intensity: **1 FLOP per byte**. Way below 295.
+
+So single-user decode uses well under 1% of an H100's math. It's purely a bandwidth problem. Batching 64 users multiplies the same weights by 64 vectors at once: same bytes, 64× the FLOPs, intensity 64. That's the whole economic argument for batching, and module 06 is built on it.
+
+### Example: a big matrix-matrix product (prefill, training)
+
+For two `n × n` matrices: FLOPs `2n³`, bytes about `3·2n²`, intensity about `n/3`. At n = 4096 that's ~1,365, far above the ridge. Compute-bound. This is why prompt processing ("prefill") is fast per token and training keeps GPUs busy.
+
+<Callout type="info" title="Predict first">
+Before touching the simulator: on an A100 (2 TB/s), how many tokens/s can one user get from Llama 3.1 8B in BF16 (~16 GB of weights)? Write down a number. Hint: every token reads all the weights once.
+</Callout>
+
+<DecodeSpeedSim />
+
+Things to try:
+
+- Batch 1 vs batch 64 vs batch 512. Where does "Bottleneck" flip from Memory to Compute?
+- Switch the GPU from A100 to H100. Throughput at batch 1 rises by about the *bandwidth* ratio (1.6×), not the TFLOPs ratio (3.2×). Why?
+- Switch to INT4 weights at batch 1. Why does that almost quadruple speed?
+- Crank the context to 32k at batch 64. The KV cache read now rivals the weights. (Module 03 goes deep on this.)

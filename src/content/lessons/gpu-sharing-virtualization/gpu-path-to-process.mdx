@@ -1,0 +1,68 @@
+## The problem: one GPU, many tenants
+
+A GPU costs a few dollars an hour, and most workloads don't use all of it. A 0.5B model uses 2 GB of an 80 GB H100, a notebook sits idle 90% of the time, and a nightly batch job runs for an hour. So everyone eventually asks: **can we put several workloads on one GPU?**
+
+You can. There are five ways to do it, and each trades **utilization** against **isolation** differently. Isolation comes in three kinds, and you should always ask about all three:
+
+| Kind of isolation | The question | What happens without it |
+|---|---|---|
+| **Memory** | Can tenant B take memory tenant A needs? | A gets `CUDA out of memory` at 3 a.m. because B loaded a bigger model |
+| **Fault** | If B crashes the GPU, does A die too? | One buggy kernel takes down every tenant on the card |
+| **Performance** | Does B's load change A's latency? | A's p95 TTFT doubles whenever B runs a batch job (the "noisy neighbour") |
+
+This module starts at the bottom (how a GPU reaches a process at all), then compares the sharing modes, and then **measures** a noisy neighbour on your own tinyserve.
+
+## How a GPU reaches a process
+
+### On bare metal
+
+```text
+your process (PyTorch, vLLM, tinyserve)
+   │  CUDA runtime (libcudart) → CUDA driver API (libcuda.so)
+   ▼
+/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm   ← device files (character devices, major 195 + uvm)
+   │  ioctl()
+   ▼
+nvidia.ko kernel driver  →  PCIe  →  GPU
+```
+
+The kernel driver owns the hardware. Every CUDA process opens the device files and talks to the **same** driver. Each process gets its own **CUDA context**: its own GPU virtual address space and its own share of time.
+
+### In a container
+
+A container is **just a process with namespaces and cgroups**. There is no second kernel, so there is no second driver. To give a container a GPU, the runtime has to:
+
+1. **Expose the device files** (`/dev/nvidia*`) inside the container's mount namespace.
+2. **Allow them in the cgroup device rules.** By default, cgroups block access to devices the container wasn't given. With cgroup v2 this is an eBPF program attached to the cgroup.
+3. **Inject the user-space driver libraries** (`libcuda.so`, `nvidia-smi`) that match the **host's** kernel driver version.
+
+The NVIDIA Container Toolkit does all three, through a runtime hook or, more and more, through **CDI** (the Container Device Interface): a YAML spec that lists the device nodes, mounts and environment variables for a device. Runtimes like Docker (25+), Podman and containerd read it.
+
+```bash
+# Generate and inspect the CDI spec on a GPU host
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+nvidia-ctk cdi list                       # e.g. nvidia.com/gpu=0, nvidia.com/gpu=all
+docker run --rm --device nvidia.com/gpu=all ubuntu nvidia-smi   # CDI-style request
+```
+
+<KeyIdea>
+Containers share the host's kernel driver. That makes them cheap and fast (no virtualization overhead at all), but it also means **a container is never more isolated from the GPU than the driver lets it be.**
+</KeyIdea>
+
+### In a virtual machine
+
+A VM has its **own** kernel and therefore needs its **own** driver. There are three ways to give it a GPU:
+
+- **PCIe passthrough (VFIO).** The host hands the whole PCIe device to the VM. The **IOMMU** remaps the device's DMA so it can only reach the VM's memory. The guest loads the normal NVIDIA driver and sees a real GPU at near-native speed. One GPU, one VM. **This is what your cloud GPU instance is**: an H100 "VM" on AWS, GCP or Azure is a passthrough GPU.
+- **NVIDIA vGPU.** A host driver (licensed NVIDIA AI Enterprise / vGPU software) splits a GPU into virtual GPUs with fixed framebuffer sizes. These are presented as mediated devices or, on newer GPUs, **SR-IOV virtual functions**. vGPUs are time-sliced, or on A100/H100 can be backed by MIG slices. It's common in VDI and enterprise private clouds.
+- **SR-IOV.** A PCIe standard where one physical function exposes several virtual functions, each assignable to a VM. Several recent datacenter GPUs use it under the hood of their virtualization stack (AMD MI-series offers SR-IOV-based partitioning too).
+
+**Confidential computing** goes one step further. On H100 and newer, a GPU in CC mode works with a confidential VM (Intel TDX or AMD SEV-SNP) so that data crossing PCIe is encrypted and the host or hypervisor can't read the model or the prompts. The cost is mostly extra copies (bounce buffers) on host↔GPU transfers, so it matters most for transfer-heavy workloads.
+
+<Curiosity title="Curiosity corner: where are you, really?">
+
+- On any cloud GPU instance, run `systemd-detect-virt` and `cat /sys/class/dmi/id/product_name`. You're in a VM. Now run `lspci -nnk | grep -A3 -i nvidia`. The GPU looks completely real. That's passthrough.
+- Docker Desktop on a Mac runs containers inside a small Linux VM. Run `docker run --rm alpine uname -a` and compare it with `uname -a` on the Mac. Whose kernel is that?
+- A container sees `nvidia-smi` report the **host's** driver version, even if the image was built with a different CUDA version. Which of the two must be newer for things to work? (Module 01 has the answer.)
+
+</Curiosity>

@@ -1,0 +1,45 @@
+## Prefill vs decode
+
+The loop has two very different phases.
+
+| | Prefill | Decode |
+|---|---|---|
+| When | Once, at the start of a request | Once per generated token |
+| Tokens processed | The whole prompt in parallel (e.g. 2,000) | 1 per sequence |
+| Shape of the math | matrix × matrix | matrix × vector |
+| Bottleneck | **Compute** (FLOPs) | **Memory bandwidth** (reading weights + KV cache) |
+| User-facing metric | **TTFT**: time to first token | **TPOT / ITL**: time per output token, inter-token latency |
+
+Remember the ridge point from module 02. In prefill, each weight read from memory is used for thousands of tokens, so intensity is high. In decode, each weight is used once per sequence, so intensity is roughly equal to the batch size.
+
+<KeyIdea>
+Prefill is a compute problem. Decode is a memory-bandwidth problem. Almost every serving optimization targets one of the two.
+</KeyIdea>
+
+## The KV cache
+
+During decode, the new token's query must attend to the keys and values of **every previous token**. Recomputing them each step would make generation quadratic. Instead, the engine stores them: the **KV cache**.
+
+Size per token:
+
+```text
+KV bytes per token = 2 (K and V) × layers × kv_heads × head_dim × bytes_per_value
+```
+
+For Llama 3.1 8B (32 layers, 8 KV heads, head_dim 128, BF16):
+
+```text
+2 × 32 × 8 × 128 × 2 bytes = 131,072 bytes = 128 KiB per token
+```
+
+So one sequence at 8k context needs **1 GiB** of KV cache, and 32 such users need **32 GiB**, twice the size of the model weights. **The KV cache, not the weights, is usually what limits how many users one GPU can serve.**
+
+### GQA: why `kv_heads` is small
+
+Older models had one K/V head per query head (32 for a 7B). Modern models use **grouped-query attention (GQA)**: many query heads share a few K/V heads (8 for Llama 3, 4 for Qwen2.5 7B). That cuts the KV cache 4–8× at almost no quality cost. It's an architecture choice made for *inference infra*. Some models go further with MLA (DeepSeek) or sliding-window attention (Gemma, Mistral).
+
+<Callout type="info" title="Predict first">
+How many 8k-token conversations can Llama 3.1 8B in BF16 hold on a single 24 GB L4? Weights are ~16 GB. Write a number, then check with the calculator. Then switch to Qwen2.5 7B (4 KV heads) and to FP8 KV cache.
+</Callout>
+
+<VramCalculator defaultModel="llama-8b" defaultGpu="l4" />

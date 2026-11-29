@@ -1,0 +1,78 @@
+## Deploying an LLM server properly
+
+A production-ish vLLM Deployment has a few parts that a toy one doesn't:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: vllm-qwen }
+  template:
+    metadata:
+      labels: { app: vllm-qwen }
+    spec:
+      tolerations:
+        - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.11.0   # pin a version; never :latest in prod
+          args: ["--model", "Qwen/Qwen2.5-1.5B-Instruct", "--max-model-len", "4096"]
+          env:
+            - name: HF_TOKEN
+              valueFrom: { secretKeyRef: { name: hf-token, key: token } }
+          ports: [{ containerPort: 8000, name: http }]
+          resources:
+            limits: { nvidia.com/gpu: 1, memory: 24Gi }
+            requests: { cpu: "4", memory: 16Gi }
+          volumeMounts:
+            - { name: model-cache, mountPath: /root/.cache/huggingface }
+            - { name: shm, mountPath: /dev/shm }
+          startupProbe:          # model download + load can take minutes
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 10
+            failureThreshold: 90 # up to 15 minutes
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 15
+            failureThreshold: 4
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: { claimName: hf-cache }
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 8Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen
+spec:
+  selector: { app: vllm-qwen }
+  ports: [{ port: 80, targetPort: 8000 }]
+```
+
+Why each piece matters:
+
+- **startupProbe with a long budget.** Without it, the liveness probe kills the pod while it's still downloading 16 GB of weights. Classic crash loop.
+- **Shared memory (`/dev/shm`).** Multi-GPU (NCCL) and some tokenizer workers need more than Docker's 64 MB default.
+- **Model cache volume.** Otherwise every restart re-downloads the model from Hugging Face.
+- **Pinned image tag.** vLLM moves fast; flags change between versions.
+
+### Model storage: the cold-start problem
+
+The slowest part of starting an LLM pod is usually **getting the weights onto the GPU**. A 70B BF16 model is ~140 GB. Rough timings:
+
+| Source | Throughput | 16 GB (8B) | 140 GB (70B) |
+|---|---|---|---|
+| Hugging Face over the internet | 50–200 MB/s | 1.5–5 min | 12–45 min |
+| Cloud object storage (S3/GCS) in-region | 0.5–2 GB/s | 10–30 s | 1–5 min |
+| Network PVC (EBS, PD, NFS) | 0.2–1 GB/s | 15–80 s | 2–12 min |
+| Local NVMe (node cache) | 2–7 GB/s | 3–8 s | 20–70 s |
+
+Options, from simplest to fastest: a shared ReadWriteMany PVC that's pre-populated, an init container that copies from object storage to local NVMe, a node-level cache DaemonSet, baking weights into the container image (works for small models; huge images are their own pain), and streaming loaders (e.g. Run:ai Model Streamer, supported by vLLM).

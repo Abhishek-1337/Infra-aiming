@@ -1,0 +1,133 @@
+## Fusion: the cheapest speedup for memory-bound ops
+
+Look at RMSNorm, which runs twice per layer:
+
+```python
+x = x.float()                                   # read T×H fp16, write T×H fp32
+x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)   # pow, mean, add, rsqrt, mul
+return weight * x.to(dtype)                     # cast, mul
+```
+
+Every line is a separate kernel that reads its input from HBM and writes its output back. That's around 6 kernels and roughly 10 full passes over the activations, all to compute something that needs **one read and one write**. A fused kernel loads a row into registers, does all the math there and stores the result once.
+
+| | Kernels | HBM traffic (per row of H values) | Launch cost |
+|---|---|---|---|
+| PyTorch eager RMSNorm | ~6 | ~10 × H × bytes | ~6 launches |
+| Fused RMSNorm | 1 | 2 × H × bytes | 1 launch |
+
+The same goes for SwiGLU's `silu(gate) * up` (2 kernels and a full intermediate tensor become 1 kernel), for RoPE, and for residual add + norm. Production engines fuse all of these, and **FlashAttention** is the extreme case: the entire attention computation in one kernel, so the T×T score matrix never touches HBM.
+
+There's a second, cheaper kind of fusion: **GEMM fusion**. q, k and v all read the same input, so concatenate their weight matrices and do one GEMM. Same for `gate` and `up`. tinyserve's `kernels.fuse_projections(model)` does this: **211 matmuls per decode step become 121** (counted with the profiler: 30 layers × 7 projections + lm_head, versus 30 × 4 + 1).
+
+## Triton: kernels in Python
+
+[Triton](https://triton-lang.org) lets you write a kernel per **block of data** instead of per thread. You think in tiles, and the compiler handles coalescing, shared memory and vectorization. Here is tinyserve's fused RMSNorm (`tinyserve/kernels/triton_kernels.py`):
+
+```python
+@triton.jit
+def _rmsnorm_kernel(X, W, Y, x_row_stride, y_row_stride, N, eps, BLOCK: tl.constexpr):
+    row = tl.program_id(0)                       # one program per row (token)
+    cols = tl.arange(0, BLOCK)                   # BLOCK = next power of 2 ≥ hidden size
+    mask = cols < N
+    x = tl.load(X + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / N              # the reduction happens in registers
+    rstd = 1.0 / tl.sqrt(var + eps)
+    w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(Y + row * y_row_stride + cols, (x * rstd * w).to(Y.dtype.element_ty), mask=mask)
+
+def rmsnorm_triton(x, weight, eps):
+    x2 = x.reshape(-1, x.shape[-1])
+    y = torch.empty_like(x2)
+    _rmsnorm_kernel[(x2.shape[0],)](x2, weight, y, x2.stride(0), y.stride(0), x2.shape[1], eps,
+                                    BLOCK=triton.next_power_of_2(x2.shape[1]))
+    return y.view(x.shape)
+```
+
+tinyserve dispatches through `tinyserve.kernels`: `kernels.rmsnorm(...)` uses Triton when the tensor is on CUDA and Triton is installed, and the plain PyTorch reference otherwise. The model calls it when `--use-triton-kernels` is on, so the flag is safe everywhere and only does something on NVIDIA GPUs.
+
+<Lab id="gpu-programming-profiling-triton" title="Fused RMSNorm and SiLU×mul in Triton: correct first, then fast" level="intermediate" time="45–60 min" env="NVIDIA GPU (Colab/Kaggle T4 is fine), torch + triton (preinstalled on Colab)">
+
+<NoGpu title="Run the kernels on CPU with Triton's interpreter">
+
+Triton has an interpreter mode, `TRITON_INTERPRET=1`, that runs kernels on the CPU with numpy. It's slow and useless for timing, but perfect for **correctness**. Triton ships Linux wheels only, so on a Mac use a Linux container:
+
+```bash
+cd tinyserve
+docker run --rm -it -v "$PWD:/src" -w /src python:3.12-slim bash
+pip install triton numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+TRITON_INTERPRET=1 python -c "
+import torch
+from tinyserve.kernels.triton_kernels import rmsnorm_triton
+from tinyserve.kernels.reference import rmsnorm_ref
+x, w = torch.randn(7, 576), torch.randn(576)
+print((rmsnorm_triton(x, w, 1e-5) - rmsnorm_ref(x, w, 1e-5)).abs().max())"
+```
+
+We ran exactly this (Triton 3.9, Linux arm64 container on an M4). Max error was **9.5e-7** in fp32 and **0.0078** in fp16, the latter because the reference rounds to fp16 before applying the weight. SiLU×mul: **4.8e-7**. Steps 1 and 2 below work in interpreter mode. Skip step 3's timing.
+
+</NoGpu>
+
+<Step n={1} title="Check correctness against the PyTorch reference">
+
+```python
+import torch
+from tinyserve.kernels.triton_kernels import rmsnorm_triton, silu_mul_triton
+from tinyserve.kernels.reference import rmsnorm_ref, silu_mul_ref
+
+for dtype in (torch.float32, torch.float16):
+    x = torch.randn(4096, 576, device="cuda", dtype=dtype)
+    w = torch.randn(576, device="cuda", dtype=dtype)
+    torch.testing.assert_close(rmsnorm_triton(x, w, 1e-5), rmsnorm_ref(x, w, 1e-5), atol=1e-2, rtol=1e-2)
+print("ok")
+```
+
+Then run the repo's tests on the GPU: `pytest tests/test_kernels.py -v`. The Triton tests run automatically when CUDA is present.
+
+</Step>
+
+<Step n={2} title="Benchmark: fused vs eager, and vs torch.compile">
+
+```python
+import triton.testing as tt
+
+for T in (1, 16, 256, 4096):           # decode batch sizes ... a big prefill
+    x = torch.randn(T, 576, device="cuda", dtype=torch.float16)
+    w = torch.randn(576, device="cuda", dtype=torch.float16)
+    eager = tt.do_bench(lambda: rmsnorm_ref(x, w, 1e-5))
+    fused = tt.do_bench(lambda: rmsnorm_triton(x, w, 1e-5))
+    comp = torch.compile(rmsnorm_ref)
+    comp(x, w, 1e-5)                    # compile once
+    compiled = tt.do_bench(lambda: comp(x, w, 1e-5))
+    gbs = 2 * x.numel() * 2 / (fused * 1e-3) / 1e9
+    print(f"T={T:>5}  eager {eager*1000:7.1f} us  triton {fused*1000:7.1f} us  compile {compiled*1000:7.1f} us  ({gbs:.0f} GB/s)")
+```
+
+</Step>
+
+<Step n={3} title="Turn it on in tinyserve">
+
+```bash
+python -m tinyserve.profiling --device cuda --batch 8 --mode timing
+python -m tinyserve.profiling --device cuda --batch 8 --mode timing --use-triton-kernels --fuse-projections
+```
+
+</Step>
+
+<Hint>
+
+At `T=1` the fused kernel can be *slower* per microsecond of GPU time than you'd expect, but it is still one launch instead of six. Look at wall-clock time, not just kernel time. `torch.compile` generates Triton kernels too: if yours is close to `torch.compile`, you've done well.
+
+</Hint>
+
+<Solution>
+
+Expected on a **T4** (not measured by us):
+
+- Correctness: fp32 errors around `1e-6`, fp16 around `1e-3`.
+- `T=4096` (the bandwidth-bound regime): eager ~6 kernels, roughly 3–6× slower than fused. The Triton kernel should reach a good fraction of 320 GB/s.
+- `T=1..16` (decode): every version takes a few microseconds and is **launch-bound**. Fusion helps mainly by cutting the number of launches, and the same goes for the end-to-end decode step.
+- In tinyserve, kernels + GEMM fusion alone give a modest gain at batch 1, because the step is still a long chain of separate launches. That's what CUDA graphs are for (lab 4).
+
+</Solution>
+
+</Lab>

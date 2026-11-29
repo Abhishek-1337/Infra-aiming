@@ -1,0 +1,106 @@
+## The engines
+
+| Engine | Strengths | Notes |
+|---|---|---|
+| **vLLM** | Broadest model support, OpenAI-compatible server, huge community | Default choice to learn and run in production |
+| **SGLang** | RadixAttention, very fast structured output and multi-turn, strong on DeepSeek/MoE | Similar CLI and API to vLLM |
+| **TensorRT-LLM** | Highest peak performance on NVIDIA, FP8/FP4 kernels | Compiles engines per model/GPU; more ops work. Often used via Triton or NVIDIA NIM |
+| **llama.cpp / Ollama** | CPU, Apple Silicon, GGUF, single-user | Not built for high concurrency |
+| **TGI** (Hugging Face) | Simple, production-hardened | Now in maintenance mode; HF recommends vLLM/SGLang for new work |
+
+Learn one deeply (vLLM), then benchmark the others on **your** model, GPU and traffic. Published benchmarks rarely match your workload.
+
+## How to benchmark properly
+
+A benchmark is only useful if it matches your production traffic. Decide up front:
+
+- **Input/output length distribution.** Chat (~500 in / 300 out), RAG (~4k in / 200 out), summarization (~10k in / 500 out) and code completion behave very differently.
+- **Arrival pattern.** Fixed concurrency (N users always waiting) or a request rate (Poisson arrivals at R req/s). Rate-based is closer to reality.
+- **Sweep, don't spot-check.** Run at increasing load until latency breaks your SLO. The knee of that curve is your real capacity.
+- **Warm up.** Discard the first minute (CUDA graphs capture, caches fill).
+
+Tools: `vllm bench serve` (ships with vLLM), [GuideLLM](https://github.com/vllm-project/guidellm) (sweeps rates and reports SLO-style results), `genai-perf` from NVIDIA, or plain k6/locust (module 15).
+
+<Lab id="serving-performance-baseline" title="Benchmark vLLM and find the knee" level="intermediate" time="60 min" env="1 GPU with ≥16 GB (L4, A10G, RTX 4090, T4 for a 1–3B model)">
+
+<NoGpu title="Free T4, llama-server on CPU, or a simulated vLLM">
+
+**Option 1: free T4 (closest to the real lab).** vLLM is preinstalled after `!pip install -q vllm`. Start the server in the background with `--dtype half` and a smaller model (`Qwen/Qwen2.5-0.5B-Instruct` keeps the sweep fast):
+
+```bash
+!nohup vllm serve Qwen/Qwen2.5-0.5B-Instruct --dtype half --max-model-len 4096 > vllm.log 2>&1 &
+```
+
+Then run the sweep loop in a cell with `--num-prompts 100` and rates `1 2 4 8 16 inf`. Everything else, including the knee, is the real thing.
+
+**Option 2: CPU with llama-server.** Give it several slots so it can batch, then point the benchmark at it:
+
+```bash
+llama-server -hf Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M -c 16384 -np 8 --metrics --port 8080
+```
+
+`vllm bench serve` can target any OpenAI-compatible server (`--backend openai-chat --base-url http://localhost:8080 --endpoint /v1/chat/completions`; check `--help`). Or use GuideLLM, or the async script from module 04. Use rates around `0.5 1 2 4` and short outputs (`--random-output-len 64`). You'll find a knee at a much lower rate, but the **same shape**: flat TTFT, then a wall.
+
+**Option 3: practise the tooling against a simulator.** [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim) speaks the vLLM API with configurable TTFT and inter-token latency and no GPU. It's good for learning `vllm bench serve` and GuideLLM output, but the "knee" is only as real as the latency model you configure.
+
+</NoGpu>
+
+<Step n={1} title="Start the server">
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install vllm
+
+vllm serve Qwen/Qwen2.5-1.5B-Instruct \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.90
+```
+
+Record the KV cache size and "maximum concurrency" lines from the startup log in your notebook.
+
+</Step>
+
+<Step n={2} title="Run a load sweep">
+
+In a second terminal:
+
+```bash
+for rate in 1 2 4 8 16 32 inf; do
+  vllm bench serve \
+    --backend vllm \
+    --model Qwen/Qwen2.5-1.5B-Instruct \
+    --dataset-name random \
+    --random-input-len 512 --random-output-len 256 \
+    --num-prompts 200 \
+    --request-rate $rate \
+    --save-result --result-filename rate_$rate.json
+done
+```
+
+(Older vLLM versions ship the same tool as `python benchmarks/benchmark_serving.py` in the repo.)
+
+</Step>
+
+<Step n={3} title="Plot it">
+
+For each rate, note output throughput (tok/s), median and p99 TTFT, and median TPOT. Plot throughput on X and p99 TTFT on Y. Where does the curve go vertical?
+
+</Step>
+
+<Hint>
+`--request-rate inf` sends everything at once: that gives you max throughput, but TTFT will be terrible because most requests sit in the queue. Watch the vLLM server log: it prints `Running: N reqs, Waiting: M reqs` and KV cache usage every few seconds.
+</Hint>
+
+<Solution>
+
+Typical shape on a single mid-range GPU with a 1.5B model:
+
+- At low rates, throughput grows linearly with rate and TTFT stays flat (tens of ms).
+- Throughput then flattens near the engine's max (several thousand tok/s for a model this small) while TPOT creeps up as batches get bigger.
+- Past the knee, TTFT p99 explodes from ms to seconds because requests queue. That's the capacity limit: back off to ~70–80% of the knee rate for production headroom.
+
+If TPOT rises a lot while throughput barely moves, you're compute-saturated. If "Waiting" grows while KV usage is ~100%, you're KV-memory bound: try `--kv-cache-dtype fp8`, a quantized model, or a shorter `--max-model-len`.
+
+</Solution>
+
+</Lab>

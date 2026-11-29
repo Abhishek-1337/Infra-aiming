@@ -1,0 +1,63 @@
+<Lab id="quantization-gguf-ladder" title="The GGUF quantization ladder: size, speed, perplexity" level="intermediate" time="60 min" env="laptop with 16 GB RAM or any GPU box; llama.cpp built or installed">
+
+<Step n={1} title="Get a full-precision GGUF">
+
+Either download an F16/BF16 GGUF from a `*-GGUF` repo, or convert yourself from a llama.cpp checkout:
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+uv venv && source .venv/bin/activate && uv pip install -r requirements.txt
+huggingface-cli download Qwen/Qwen2.5-1.5B-Instruct --local-dir models/qwen1.5b
+python convert_hf_to_gguf.py models/qwen1.5b --outfile models/qwen1.5b-f16.gguf --outtype f16
+```
+
+</Step>
+
+<Step n={2} title="Quantize to several levels">
+
+```bash
+for q in Q8_0 Q5_K_M Q4_K_M Q3_K_M Q2_K; do
+  llama-quantize models/qwen1.5b-f16.gguf models/qwen1.5b-$q.gguf $q
+done
+ls -lh models/*.gguf
+```
+
+</Step>
+
+<Step n={3} title="Benchmark speed">
+
+```bash
+llama-bench -m models/qwen1.5b-f16.gguf -m models/qwen1.5b-Q8_0.gguf -m models/qwen1.5b-Q4_K_M.gguf -m models/qwen1.5b-Q2_K.gguf
+```
+
+`pp512` is prompt processing (prefill) tokens/s, `tg128` is text generation (decode) tokens/s.
+
+</Step>
+
+<Step n={4} title="Measure perplexity">
+
+Download the WikiText-2 raw test set (llama.cpp has a `scripts/get-wikitext-2.sh` helper), then for each file:
+
+```bash
+llama-perplexity -m models/qwen1.5b-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 --chunks 100
+```
+
+</Step>
+
+<Step n={5} title="Make a table">
+
+For each level: file size, bits/weight (size × 8 / params), `pp512`, `tg128`, perplexity. Where is the "knee"?
+
+</Step>
+
+<Hint>
+`--chunks 100` keeps the perplexity run to a few minutes. Absolute perplexity values depend on context length and chunks, so only compare runs with identical settings. If binaries are named differently in your build (older builds used `quantize`, `perplexity`), check `ls build/bin`.
+</Hint>
+
+<Solution>
+
+Typical pattern: size scales almost exactly with bits. `tg128` (decode) rises nearly in proportion as size shrinks, because decode is memory-bound. `pp512` (prefill) changes much less and can even drop for some quant types, because prefill is compute-bound and dequantization adds work. Perplexity barely moves from F16 to Q8_0 and Q5_K_M, rises a little at Q4_K_M, more at Q3_K_M, and jumps at Q2_K. Small models (1–3B) suffer more from low bits than large ones (70B), which is why "a 70B at 4-bit beats a 13B at 16-bit" is a common rule of thumb.
+
+</Solution>
+
+</Lab>

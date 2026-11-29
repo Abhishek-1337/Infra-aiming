@@ -1,0 +1,54 @@
+## How 70B+ models get served in practice
+
+A cheat sheet for common setups (BF16 unless noted, leave ~20–30% of memory for KV cache):
+
+| Model | Typical deployment |
+|---|---|
+| 7–8B | 1 GPU (24 GB+). Replicate for throughput. |
+| 32B | 1× 80 GB GPU, or 2× 48 GB with TP=2, or FP8/INT4 on one 48 GB card |
+| 70B | 2× 80 GB (TP=2) in FP8 or 4× 80 GB (TP=4) in BF16. INT4 fits one 80 GB GPU. |
+| 405B | 8× H100 in FP8 (TP=8), or 8× H200 / MI300X in BF16, or 2 nodes with TP=8 × PP=2 |
+| Large MoE (DeepSeek-V3/R1 class, 600B+) | 8× H200/B200 or MI300X in FP8, increasingly with expert parallel across nodes |
+
+Notice how quantization (module 05) and parallelism trade off: FP8 halves the number of GPUs you need for the same model, which also halves the communication.
+
+<PyRunner
+  title="How much does tensor parallelism actually speed up decode?"
+  code={`
+# Simple model of ONE decode step for a dense model with tensor parallelism.
+params_b   = 70.6      # billions of parameters (Llama 3.1 70B)
+bytes_pp   = 2         # BF16
+layers     = 80
+hidden     = 8192
+batch      = 16
+hbm_gbs    = 3350      # H100 memory bandwidth, GB/s
+efficiency = 0.7
+
+links = {
+    "NVLink4": (450, 3e-6),   # (GB/s, latency per all-reduce in seconds)
+    "PCIe4":   (25, 12e-6),
+}
+
+def step_time(tp, link):
+    bw, lat = links[link]
+    weights = params_b * 1e9 * bytes_pp
+    t_mem = (weights / tp) / (hbm_gbs * 1e9) / efficiency
+    msg = batch * hidden * 2                      # bytes per all-reduce
+    if tp == 1:
+        t_comm = 0.0
+    else:
+        one = 2 * (tp - 1) / tp * msg / (bw * 1e9) + lat
+        t_comm = 2 * layers * one                 # 2 all-reduces per layer
+    return t_mem, t_comm
+
+for link in links:
+    print("==", link)
+    base = sum(step_time(1, link))
+    for tp in [1, 2, 4, 8]:
+        m, c = step_time(tp, link)
+        t = m + c
+        print(f"TP={tp}: {t*1000:6.2f} ms/token  comm share {c/t:5.1%}  speedup {base/t:4.2f}x")
+# Note: TP=1 for 70B BF16 doesn't even fit on one 80 GB GPU. The row is a reference point.
+# Try: batch = 256. Try: latency 30e-6 (cross-node). When does TP stop paying off?
+`}
+/>

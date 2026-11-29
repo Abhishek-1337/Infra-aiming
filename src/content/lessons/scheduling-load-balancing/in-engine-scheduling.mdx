@@ -1,0 +1,109 @@
+## Two schedulers, one goal
+
+When many people use one LLM service, two separate decisions get made, over and over:
+
+| Decision | Where | Asked every… | Typical knobs |
+|---|---|---|---|
+| **Which request gets the next seat** in the running batch | inside the engine (tinyserve's `scheduler.py`, vLLM's scheduler) | engine step (milliseconds) | policy (FCFS, priority, fair), token budget, preemption victim, queue limit |
+| **Which replica gets this request** | in front of the engines (a router, gateway or load balancer) | request | round robin, least loaded, prefix/KV-aware, health, retries |
+
+Both control the same things users feel: **time to first token (TTFT)**, the smoothness of the stream (**ITL**), and whether the service falls over when traffic spikes. Both are also where "it worked in my benchmark" turns into "the enterprise customer's batch job starved everyone else".
+
+In module 08 you built the mechanism: continuous batching, a token budget, preemption. This module is about **policy**: you'll add three scheduling policies and admission control to tinyserve, then build an LLM-aware router and race it against plain round robin.
+
+<KeyIdea>
+An LLM request isn't a unit of work. One request can cost 200× another (a 30k-token prompt vs "hi"). Every classic scheduling and load-balancing technique gets better or worse depending on how it copes with that.
+</KeyIdea>
+
+## Inside the engine: who gets the next seat?
+
+Recall the shape of `Scheduler.schedule()` from module 08: running sequences go first (each decode takes 1 token of budget), then waiting sequences fill whatever seats (`max_num_seqs`), token budget (`max_num_batched_tokens`) and KV blocks are left. A **policy** only answers two questions:
+
+```python
+class Policy:
+    def pick_next(self, waiting: list[Sequence]) -> int:   # which waiting request gets a free seat?
+        return 0                                            # FCFS: the oldest
+    def pick_victim(self, candidates: list[Sequence]) -> int:  # KV ran out: whom do we preempt?
+        return len(candidates) - 1                          # FCFS: the newest
+    def on_scheduled(self, seq, num_tokens): ...            # accounting hook (fair share)
+```
+
+It never changes *what* a request generates, only *when*. tinyserve's tests check exactly that: every policy produces token-for-token the same greedy output as Hugging Face.
+
+### FCFS and head-of-line blocking
+
+First come, first served is the default everywhere (vLLM included) because it's simple and starvation-free. Its weaknesses:
+
+- **Head-of-line blocking by a long prompt.** A 20k-token prompt arrives. Without chunked prefill, the next step processes all 20k tokens and every running stream stalls for that whole step. You measured this in module 08: with a 512-token budget, ITL p95 was **394 ms**; with a 32-token budget it dropped to **52 ms**, at the cost of TTFT. **Chunked prefill is a scheduling tool**: the token budget is how you trade TTFT for everyone else's smoothness.
+- **Head-of-line blocking by memory.** If the first waiting request needs more KV blocks than are free, FCFS waits, even if smaller requests behind it would fit. tinyserve does this on purpose (`break` in the waiting loop). Skipping ahead raises utilization but can starve big requests forever. vLLM also keeps FCFS order by default.
+- **No notion of importance.** A paying customer's chat waits behind a nightly batch job's 5,000 summarization requests.
+
+### Priority, and the starvation problem
+
+Give each request a number, lower = more important (like Unix `nice`, and vLLM's priority scheduling). tinyserve reads it from the `X-Priority` header:
+
+```python
+class PriorityPolicy(Policy):
+    aging_per_s = 0.5   # TINYSERVE_PRIORITY_AGING env var
+
+    def effective(self, seq, now):
+        return seq.priority - self.aging_per_s * (now - seq.arrival_time)
+
+    def pick_next(self, waiting):
+        now = self.clock()
+        return min(range(len(waiting)), key=lambda i: (self.effective(waiting[i], now), waiting[i].arrival_time))
+
+    def pick_victim(self, candidates):          # preempt the least important, newest first
+        now = self.clock()
+        return max(range(len(candidates)), key=lambda i: (self.effective(candidates[i], now), candidates[i].arrival_time))
+```
+
+Strict priority has a classic failure mode: **starvation**. If high-priority work keeps the engine full, low-priority work waits forever. **Aging** fixes it: the longer a request waits, the more important it becomes. With `aging_per_s = 0.5`, a priority-2 request that has waited 4 s competes like a fresh priority-0 one.
+
+### Fair share across tenants
+
+Priority answers "who matters more". Multi-tenant services usually need a different question answered: "**nobody gets to hog the engine**". One customer's script sends 500 requests in a loop; another customer sends one. Under FCFS the second customer waits behind all 500.
+
+tinyserve's `fair` policy counts the tokens computed for each tenant (`X-Tenant` header) and gives the next free seat to the waiting tenant that has been served the least, which is the idea behind start-time fair queuing and deficit round robin:
+
+```python
+class FairSharePolicy(Policy):
+    max_lag_tokens = 4096
+
+    def __init__(self):
+        self.served = defaultdict(float)              # tenant -> tokens computed
+
+    def on_scheduled(self, seq, num_tokens):
+        self.served[seq.tenant] += num_tokens
+
+    def pick_next(self, waiting):
+        tenants = {s.tenant for s in waiting}
+        top = max(self.served.values(), default=0)
+        for t in tenants:                              # bounded credit for idle tenants
+            self.served[t] = max(self.served[t], top - self.max_lag_tokens)
+        best = min(tenants, key=lambda t: self.served[t])
+        return next(i for i, s in enumerate(waiting) if s.tenant == best)   # FCFS within a tenant
+```
+
+The `max_lag_tokens` clamp matters. Without it, a tenant that was idle for an hour arrives with an hour of "credit" and starves everyone else while it catches up.
+
+### Preemption: choosing the victim
+
+When KV memory runs out mid-flight, someone has to give their blocks back (module 08). Victim choice is policy too:
+
+| Policy | Victim | Why |
+|---|---|---|
+| FCFS | the newest running request | it has the least work to redo, and it's fair to the ones that came first |
+| Priority | least important, then newest | protects important work |
+| Fair | a request from the most-served tenant | the heavy user pays for the memory pressure |
+
+Remember that preemption by recompute **throws work away**. A scheduler that preempts constantly is busy but not productive. Watch `num_preemptions` (module 15 graphs it).
+
+### SLO-aware scheduling (where research is going)
+
+Production services increasingly schedule against explicit goals: "TTFT under 1 s for interactive traffic, best-effort for batch". Ideas you'll see in papers and newer engines:
+
+- **Deadline-based ordering** (earliest deadline first) instead of fixed priorities.
+- **Separate SLO classes**: interactive requests get small prefill chunks and priority, batch requests soak up spare capacity.
+- **Predicting output length** (a small model or heuristics) to schedule shorter jobs first, approximating shortest-job-first.
+- **Disaggregated prefill and decode** (module 12): put the two phases on different machines so they stop interfering at all.

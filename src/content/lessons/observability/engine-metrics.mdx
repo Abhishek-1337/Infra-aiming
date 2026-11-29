@@ -1,0 +1,74 @@
+## Layer 2: engine metrics (vLLM)
+
+vLLM exposes Prometheus metrics at `/metrics` on the same port as the API. The ones you'll use every day (names drift slightly between versions, so check yours with `curl localhost:8000/metrics | grep ^vllm`):
+
+| Metric | Type | Use |
+|---|---|---|
+| `vllm:time_to_first_token_seconds` | histogram | TTFT percentiles |
+| `vllm:inter_token_latency_seconds` (older: `vllm:time_per_output_token_seconds`) | histogram | ITL / TPOT percentiles |
+| `vllm:e2e_request_latency_seconds` | histogram | Total request time |
+| `vllm:request_queue_time_seconds` | histogram | Time spent waiting before scheduling |
+| `vllm:num_requests_running` | gauge | Current batch size |
+| `vllm:num_requests_waiting` | gauge | Queue depth: best saturation signal |
+| `vllm:kv_cache_usage_perc` (older: `vllm:gpu_cache_usage_perc`) | gauge | KV cache fullness, 0–1 |
+| `vllm:num_preemptions_total` | counter | KV pressure forcing evictions |
+| `vllm:prompt_tokens_total`, `vllm:generation_tokens_total` | counter | Token throughput |
+| `vllm:prefix_cache_hits_total` / `..._queries_total` | counter | Prefix cache hit rate |
+
+Handy PromQL:
+
+```promql
+# p95 TTFT over 5 minutes, per model
+histogram_quantile(0.95,
+  sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+
+# output tokens per second
+sum by (model_name) (rate(vllm:generation_tokens_total[1m]))
+
+# queue depth and batch fullness
+sum(vllm:num_requests_waiting)
+avg(vllm:kv_cache_usage_perc)
+
+# preemptions per minute (should be ~0)
+sum(rate(vllm:num_preemptions_total[5m])) * 60
+```
+
+### How histogram percentiles actually work
+
+Prometheus histograms don't store individual requests. They store **counts in buckets** (e.g. "how many TTFTs were ≤ 0.1 s, ≤ 0.25 s, ≤ 0.5 s…"), and `histogram_quantile` **interpolates** inside a bucket. If your buckets are coarse, your p99 is a guess. Try it:
+
+<PyRunner
+  title="Re-implement histogram_quantile and see how buckets distort percentiles"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+
+rng = np.random.default_rng(42)
+# true TTFT samples: mostly fast, with a slow tail
+ttft = np.concatenate([rng.lognormal(np.log(0.2), 0.4, 9500),
+                       rng.lognormal(np.log(2.5), 0.3, 500)])
+
+def histogram_quantile(q, buckets, samples):
+    # cumulative counts per upper bound, like Prometheus _bucket{le="..."}
+    bounds = list(buckets) + [float("inf")]
+    cum = [int((samples <= b).sum()) for b in bounds]
+    rank = q * cum[-1]
+    prev_b, prev_c = 0.0, 0
+    for b, c in zip(bounds, cum):
+        if c >= rank:
+            if b == float("inf"):
+                return prev_b          # Prometheus returns the last finite bound
+            # linear interpolation inside this bucket
+            return prev_b + (b - prev_b) * (rank - prev_c) / max(c - prev_c, 1)
+        prev_b, prev_c = b, c
+
+coarse = [0.1, 0.5, 1, 5, 10]
+fine   = [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4, 5, 10]
+
+for q in [0.5, 0.95, 0.99]:
+    true = np.quantile(ttft, q)
+    print(f"p{int(q*100):<3d} true={true:6.3f}s  coarse={histogram_quantile(q, coarse, ttft):6.3f}s"
+          f"  fine={histogram_quantile(q, fine, ttft):6.3f}s")
+# Try: change the slow tail from 500 to 2000 samples, or move the 2.5 s bucket. Which buckets matter most for p99?
+`}
+/>

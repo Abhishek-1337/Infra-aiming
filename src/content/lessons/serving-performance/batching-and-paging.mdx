@@ -1,0 +1,42 @@
+## Continuous batching
+
+Old-style (static) batching collects N requests, runs them together until the **longest** one finishes, then starts the next batch. Short requests finish early and their slot sits idle. New arrivals wait for the whole batch.
+
+**Continuous batching** (also called in-flight or iteration-level batching, introduced by the Orca paper) schedules at every decode step: when a sequence finishes, a waiting one takes its slot on the very next iteration. Every modern engine (vLLM, SGLang, TGI, TensorRT-LLM) does this.
+
+Predict first: with 4 slots and very different output lengths, how much faster do you think continuous batching finishes 24 requests? Write a number down, then play.
+
+<BatchingSim />
+
+Things to try in the simulator:
+
+- Set length variance to 0%. The gain almost disappears. Continuous batching wins **because** real outputs vary wildly in length.
+- Switch to "Streaming in". Static batching makes early arrivals wait for a batch to form; continuous batching starts them right away.
+- Increase slots. More slots means more throughput, until you run out of KV cache memory (next section).
+
+## PagedAttention: memory is the real batch limit
+
+Each sequence in the batch needs its own KV cache (module 03: ~128 KiB per token for Llama 3.1 8B in BF16). Early servers reserved a contiguous block sized for the **max** context length per request. A 200-token chat on an 8k-context server wasted 97% of its reservation.
+
+vLLM's **PagedAttention** borrows the idea of virtual memory paging from operating systems:
+
+- The KV cache is split into fixed-size **blocks** (16 tokens by default in vLLM).
+- Each sequence has a **block table** mapping its logical token positions to physical blocks, like a page table.
+- Blocks are allocated on demand as the sequence grows and freed the moment it finishes.
+- Sequences that share a prefix can point at the **same** physical blocks (copy-on-write).
+
+Waste drops from 60–80% to a few percent, which translates directly into more concurrent sequences and more throughput.
+
+When vLLM starts, it logs how much KV cache it got, something like `GPU KV cache size: 450,000 tokens` and a "maximum concurrency" line for your `--max-model-len`. That line is the single most useful number in the startup log.
+
+<Callout type="info" title="The knobs that control memory">
+
+- `--gpu-memory-utilization` (default 0.9): fraction of GPU memory vLLM may use. What's left after weights and activations becomes KV cache.
+- `--max-model-len`: the longest context you allow. Lower it if you don't need 128k context; it doesn't free KV memory, but it lets startup succeed on small GPUs and caps worst-case requests.
+- `--max-num-seqs`: max sequences in one batch (default 256 in recent versions). The scheduler's slot count.
+- `--max-num-batched-tokens`: token budget per scheduler step (prefill + decode). Matters with chunked prefill.
+- `--kv-cache-dtype fp8`: halve KV memory on GPUs that support it.
+
+</Callout>
+
+When the KV cache fills up, vLLM **preempts** sequences (evicts their KV and recomputes later). A burst of preemptions shows up as latency spikes; you'll see it in metrics in module 15.

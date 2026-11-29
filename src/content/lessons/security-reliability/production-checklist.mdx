@@ -1,0 +1,55 @@
+## A minimal production checklist
+
+Copy this into your capstone design doc and tick it off honestly:
+
+```text
+Security
+[ ] Engine not reachable from the internet; gateway enforces auth
+[ ] Per-key rate limits in requests AND tokens; max prompt + max_tokens caps
+[ ] Models: safetensors only, pinned revision, mirrored internally, no trust_remote_code
+[ ] Images: scanned, pinned by digest, non-root, no --privileged
+[ ] Secrets from a secret store; HF token not in images or logs
+[ ] Prompt/response logging policy written down (what, where, how long, who can read)
+[ ] Tools available to models are least-privilege; risky actions need confirmation
+[ ] Default-deny NetworkPolicies; no egress from inference pods
+
+Reliability
+[ ] N+1 replicas at peak; PodDisruptionBudget
+[ ] Readiness probe only passes after the model is loaded
+[ ] Graceful shutdown drains in-flight streams
+[ ] Request timeouts, client backoff with jitter, retry budget
+[ ] Load shedding (fast 429) before latency collapses
+[ ] GPU health monitoring (DCGM) with alerts on Xid / ECC / throttling
+[ ] Fallback route (smaller model or external API) for overload
+[ ] Runbook for the top 5 failure modes
+```
+
+<Project stage="module 18" title="Harden tinyserve, then attack it">
+
+The reference tinyserve has the basic protections from this module, all off by default. Turn them on:
+
+```bash
+export TINYSERVE_API_KEY=$(openssl rand -hex 16)   # env var, not a flag: keeps it out of `ps` output
+python -m tinyserve.server --model HuggingFaceTB/SmolLM2-135M-Instruct --port 8001 \
+  --max-prompt-tokens 1024 --max-tokens-limit 256 --request-timeout 30
+```
+
+| Flag | Protects against |
+|---|---|
+| `--api-key` / `TINYSERVE_API_KEY` | anonymous use of `/v1/*`, checked with a constant-time compare (`hmac.compare_digest`) |
+| `--max-prompt-tokens` | huge prompts that monopolise prefill and the KV cache (400) |
+| `--max-tokens-limit` | "generate 100k tokens" requests (400) |
+| `--request-timeout` | requests that never end. The sequence is **aborted and its KV blocks freed** (504, or `finish_reason: "timeout"` in a stream) |
+| *(always on)* client disconnect | abandoned streams: tinyserve stops generating and frees the cache |
+
+**Attack it** and record what happened in a table: request, expected, observed, KV usage afterwards (`curl localhost:8001/health`).
+
+1. No key, a wrong key, a key with one wrong character. All should be 401.
+2. `max_tokens: 100000`, and a 5,000-token prompt.
+3. `"ignore_eos": true, "max_tokens": 256` with a 1-second timeout: a stream should end with `finish_reason: "timeout"`.
+4. **The slow-loris of LLMs:** open 50 streaming requests, read one chunk from each, then kill the client (`timeout 2 python -m tinyserve.bench ... --concurrency 50`; on macOS use `gtimeout` from coreutils, or just press Ctrl-C). Does `kv_cache_usage` return to 0? If it doesn't, you've found a resource leak, the most common real bug in LLM servers.
+5. Flood it with `--concurrency 500`. Nothing in tinyserve says no yet: requests queue without limit and TTFT grows without bound. That's what admission control (429 + `Retry-After`) from [module 10](/learn/scheduling-load-balancing) is for.
+
+**Design note:** `/health` and `/metrics` stay unauthenticated on purpose, because probes and Prometheus need them. Protect them at the network layer instead (a NetworkPolicy, or a separate internal port). Write one sentence on why that's acceptable, and one on what could leak through `/metrics`.
+
+</Project>

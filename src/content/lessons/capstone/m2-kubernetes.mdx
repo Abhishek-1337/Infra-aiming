@@ -1,0 +1,38 @@
+<Lab id="capstone-m2-kubernetes" title="M2 · Move it to Kubernetes" level="intermediate" time="3–4 h" env="k3s or kind locally for manifests; k3s on the GPU VM for the real run">
+
+<NoGpu title="kind + fake GPU capacity">
+
+Step 1: instead of the device plugin, patch the kind node to advertise `nvidia.com/gpu` and taint it (exact commands are in module 13's GPU-path no-GPU box). Skip the `nvidia-smi` pod and use a `busybox` pod that requests a GPU to prove scheduling works. Steps 2–3 are unchanged except for the image: keep `nvidia.com/gpu: 1`, the probes, the Secret and the weight cache, but run the llama.cpp server image (or the simulator). With fake capacity set to 1, the `RollingUpdate` vs `Recreate` hint below happens to you exactly as it would on one real GPU.
+
+</NoGpu>
+
+
+<Step n={1} title="Make the GPU visible to Kubernetes">
+
+Install the NVIDIA device plugin or GPU Operator (module 13). Confirm `kubectl describe node` shows `nvidia.com/gpu` capacity and a test pod can run `nvidia-smi`.
+
+</Step>
+
+<Step n={2} title="Deploy the model server">
+
+Write a Deployment + Service for vLLM: `resources.limits` with `nvidia.com/gpu: 1`, weights from a PVC or hostPath cache, the API key from a Secret, a `startupProbe` generous enough for model loading, and a `readinessProbe` on `/health`.
+
+</Step>
+
+<Step n={3} title="Make restarts boring">
+
+Delete the pod. Time how long until it's Ready again. Then make it faster (pre-pulled image, local weights) and measure again.
+
+</Step>
+
+**Acceptance criteria**
+
+- `kubectl get pods` shows the server Ready; traffic only arrives after the model is loaded
+- Restart time measured and written down, before and after optimization
+- All manifests in Git (plain YAML, Kustomize or Helm, your choice)
+
+<Hint>
+A Deployment with a GPU and `strategy: RollingUpdate` can't start the new pod if the only GPU is taken by the old one. Use `strategy: Recreate` on a single-GPU node, or set `maxSurge: 0`.
+</Hint>
+
+</Lab>

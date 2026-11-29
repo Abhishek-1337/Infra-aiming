@@ -1,0 +1,64 @@
+<Notebook id="gpu-sharing-virtualization-notes" prompt="A's p50/p95 TTFT and ITL: alone, time-sliced, MPS, MPS-capped, (MIG). B's throughput in each. Which mode would you sell to a paying customer, and why?" />
+
+## Choosing an isolation model
+
+| Workload | Recommendation | Why |
+|---|---|---|
+| Production LLM serving, steady traffic | **Whole GPU** (or a big MIG slice for small models) | Engines pre-allocate memory and want all the bandwidth. Tail latency is the product |
+| Several small models (embeddings, rerankers, classifiers) | **MIG** slices, or MPS if MIG isn't available | Each gets predictable latency; utilization goes up |
+| Notebooks, dev, CI | **Time-slicing** | Mostly idle; isolation barely matters; any GPU works |
+| Batch jobs alongside latency-sensitive serving | **Separate GPUs**, or MIG with batch on its own instance | Batch is the classic noisy neighbour |
+| Multi-tenant SaaS with *trusted* tenants | MIG per tenant, plus quotas at the gateway (module 16) | Hardware isolation plus fair admission |
+| *Untrusted* tenants (running customer code) | **VM with passthrough** or MIG-backed vGPU, optionally confidential computing | A shared kernel driver is a shared attack surface. Containers alone are not a security boundary for this |
+
+<Callout type="warn" title="Utilization isn't the goal">
+Sharing raises average GPU utilization, the number on the finance dashboard. It can also quietly break latency SLOs, the number users feel. Measure both, as in lab 1, before you turn on time-slicing in production.
+</Callout>
+
+<Quiz
+  id="gpu-sharing-virtualization"
+  questions={[
+    {
+      q: "Two containers on the same host both use the GPU. How many NVIDIA kernel drivers are involved?",
+      options: ["Two, one per container", "One: containers share the host's kernel driver", "Zero, containers use a userspace driver", "It depends on the CUDA version in each image"],
+      answer: 1,
+      explain: "Containers are processes on the host kernel. The toolkit exposes the device files and injects user-space libraries that match the host driver."
+    },
+    {
+      q: "Which sharing mode isolates memory bandwidth between tenants?",
+      options: ["Time-slicing", "MPS with CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "MIG", "Running each tenant in its own container"],
+      answer: 2,
+      explain: "MIG instances get dedicated memory controllers and L2 slices. MPS can cap SMs, but bandwidth and cache stay shared."
+    },
+    {
+      q: "Under default time-slicing, why does a light decode workload's ITL get spiky when a heavy job shares the GPU?",
+      options: ["The heavy job steals its KV cache", "Its short kernels wait for the other context's time slice to end", "Time-slicing halves the clock speed", "The driver throttles both processes to 50% power"],
+      answer: 1,
+      explain: "Contexts take turns on the whole GPU, so each small step can wait behind a full slice of the other tenant's work."
+    },
+    {
+      q: "You rent an 'H100 VM' from a cloud provider. How does the GPU most likely reach your VM?",
+      options: ["Emulated in software", "MPS on the host", "PCIe passthrough via VFIO/IOMMU", "Over the network with RDMA"],
+      answer: 2,
+      explain: "Cloud GPU instances pass the physical device through, which is why they perform like bare metal."
+    },
+    {
+      q: "You must run untrusted customer code on shared GPUs. Which is the most appropriate isolation?",
+      options: ["Time-slicing with namespaces", "MPS with memory limits", "VMs with passthrough or MIG-backed vGPU", "One container per customer"],
+      answer: 2,
+      explain: "Containers share the host kernel and driver. For untrusted tenants you want a hypervisor boundary, plus hardware partitioning if the GPU is shared."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "NVIDIA Multi-Instance GPU User Guide", url: "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/index.html", type: "docs", note: "Profiles, placement rules, nvidia-smi mig commands, supported GPUs." },
+    { title: "NVIDIA Multi-Process Service documentation", url: "https://docs.nvidia.com/deploy/mps/index.html", type: "docs", note: "How MPS works, client limits, resource provisioning, failure behaviour." },
+    { title: "GPU Operator: GPU sharing (time-slicing)", url: "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html", type: "docs", note: "The Kubernetes side of time-slicing and its caveats." },
+    { title: "NVIDIA Container Toolkit: CDI support", url: "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html", type: "docs", note: "How device specs get GPUs into containers." },
+    { title: "Linux kernel: VFIO", url: "https://docs.kernel.org/driver-api/vfio.html", type: "docs", note: "IOMMU groups, containers and devices, from the source." },
+    { title: "Arch Wiki: PCI passthrough via OVMF", url: "https://wiki.archlinux.org/title/PCI_passthrough_via_OVMF", type: "docs", note: "The best practical walkthrough of GPU passthrough to a KVM guest." },
+    { title: "NVIDIA Virtual GPU (vGPU) documentation", url: "https://docs.nvidia.com/vgpu/index.html", type: "docs", note: "vGPU architecture, profiles and supported hypervisors." }
+  ]}
+/>

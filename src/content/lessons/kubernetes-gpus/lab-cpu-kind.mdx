@@ -1,0 +1,87 @@
+<Lab id="kubernetes-gpus-cpu-path" title="CPU path: serve a small LLM on kind" level="beginner" time="45 min" env="laptop with Docker, 8 GB+ RAM; kind, kubectl, helm">
+
+<Step n={1} title="Create a cluster">
+
+```bash
+kind create cluster --name llm
+kubectl get nodes
+```
+
+</Step>
+
+<Step n={2} title="Deploy Ollama with a model cache">
+
+Save this as `ollama.yaml` and `kubectl apply -f ollama.yaml`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: ollama-models }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 5Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: ollama }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: ollama } }
+  template:
+    metadata: { labels: { app: ollama } }
+    spec:
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          ports: [{ containerPort: 11434 }]
+          resources:
+            requests: { cpu: "2", memory: 2Gi }
+            limits: { memory: 4Gi }
+          readinessProbe:
+            httpGet: { path: /, port: 11434 }
+          volumeMounts: [{ name: models, mountPath: /root/.ollama }]
+      volumes:
+        - name: models
+          persistentVolumeClaim: { claimName: ollama-models }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ollama }
+spec:
+  selector: { app: ollama }
+  ports: [{ port: 11434, targetPort: 11434 }]
+```
+
+</Step>
+
+<Step n={3} title="Pull a model and call it through the Service">
+
+```bash
+kubectl exec deploy/ollama -- ollama pull qwen2.5:0.5b
+kubectl port-forward svc/ollama 11434:11434 &
+curl http://localhost:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"Say hi in 5 words"}]}'
+```
+
+</Step>
+
+<Step n={4} title="Break it on purpose">
+
+- Delete the pod (`kubectl delete pod -l app=ollama`). Is the model still there after it restarts? Why?
+- Set `limits.memory` to `512Mi` and pull a bigger model. What does `kubectl describe pod` say?
+- Scale to 2 replicas. Does the second replica start? (Hint: ReadWriteOnce.)
+
+</Step>
+
+<Hint>
+OOM-killed containers show `Reason: OOMKilled` and exit code 137 in `kubectl describe pod`. A ReadWriteOnce volume can be mounted by one node at a time; on single-node kind both pods can actually share it, which is exactly the kind of thing that breaks when you move to a real multi-node cluster.
+</Hint>
+
+<Solution>
+
+The model survives pod restarts because it lives on the PVC, not in the container filesystem. A too-small memory limit gets the container OOM-killed (exit code 137) when the model loads. For multiple replicas across nodes you need either ReadWriteMany storage, per-node caches, or each replica downloading its own copy; this is the same model-storage problem you'll face with GPUs, just smaller.
+
+</Solution>
+
+</Lab>

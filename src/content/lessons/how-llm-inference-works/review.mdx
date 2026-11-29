@@ -1,0 +1,57 @@
+<Notebook id="how-llm-inference-works-notes" prompt="TTFT by prompt length, decode tok/s with and without cache, chars/token for your documents:" />
+
+<Curiosity>
+
+- Why does the KV cache grow linearly with context, but attention compute in prefill grows quadratically? What does that imply for 128k-context requests?
+- Two users send prompts that share the same 2,000-token system prompt. Does the engine need to compute that KV cache twice? (Look up "prefix caching" before module 06.)
+- If decode is memory-bound, could you generate several tokens per forward pass to use the idle compute? (Look up "speculative decoding".)
+- Look at `config.json` for a model you like. Find `num_hidden_layers`, `num_key_value_heads`, and `head_dim` (or `hidden_size / num_attention_heads`). Compute its KV bytes per token by hand.
+
+</Curiosity>
+
+<Quiz
+  id="how-llm-inference-works"
+  questions={[
+    {
+      q: "Which phase determines time-to-first-token (ignoring queueing)?",
+      options: ["Decode", "Prefill", "Sampling", "Tokenization"],
+      answer: 1,
+      explain: "The whole prompt is processed in prefill before the first output token can be produced."
+    },
+    {
+      q: "KV cache per token for a model with 40 layers, 8 KV heads, head_dim 128, in BF16?",
+      options: ["80 KiB", "160 KiB", "320 KiB", "40 KiB"],
+      answer: 1,
+      explain: "2 × 40 × 8 × 128 × 2 bytes = 163,840 bytes = 160 KiB."
+    },
+    {
+      q: "Why does batching many users barely slow down each user at small batch sizes?",
+      options: ["The GPU has more cores than needed", "Weight reads are shared by the whole batch, and they dominate step time", "The KV cache is shared between users", "Batching skips the MLP"],
+      answer: 1,
+      explain: "Decode is bound by reading weights; reading them once for 16 users costs about the same as for 1."
+    },
+    {
+      q: "Grouped-query attention mainly helps inference by…",
+      options: ["Reducing the number of layers", "Shrinking the KV cache", "Making the tokenizer faster", "Reducing prefill FLOPs by 8×"],
+      answer: 1,
+      explain: "Fewer K/V heads means fewer bytes stored and read per token."
+    },
+    {
+      q: "A user complains your self-hosted model gives weird, rambling answers but the same weights are fine elsewhere. A prime suspect is…",
+      options: ["The GPU model", "A wrong or missing chat template", "Too much VRAM", "The KV cache precision"],
+      answer: 1,
+      explain: "Chat models expect specific role tokens. Without them, they behave like base models."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "The Illustrated Transformer (Jay Alammar)", url: "https://jalammar.github.io/illustrated-transformer/", type: "blog", note: "Visual intuition for attention, if you want it." },
+    { title: "Transformer Inference Arithmetic (kipply)", url: "https://kipp.ly/transformer-inference-arithmetic/", type: "blog", note: "The napkin math of inference, in depth. Highly recommended." },
+    { title: "LLM Inference Performance Engineering: Best Practices (Databricks)", url: "https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices", type: "blog", note: "TTFT, TPOT, memory-bandwidth utilization, batching." },
+    { title: "GQA paper (Ainslie et al., 2023)", url: "https://arxiv.org/abs/2305.13245", type: "paper", note: "Why modern models have few KV heads." },
+    { title: "Andrej Karpathy: Let's build the GPT tokenizer", url: "https://www.youtube.com/watch?v=zduSFxRajkE", type: "video", note: "Everything about BPE, built from scratch." },
+    { title: "Hugging Face: chat templates", url: "https://huggingface.co/docs/transformers/main/en/chat_templating", type: "docs", note: "How role tokens are applied, and how to debug them." }
+  ]}
+/>

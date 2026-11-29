@@ -1,0 +1,56 @@
+## The gap module 08 left you with
+
+At the end of module 08 you measured something odd. On an M4, tinyserve decodes SmolLM2-135M at batch 1 in about **12–14 ms per token**, whether it runs on the CPU or on the Apple GPU. But a decode step only has to read the weights once:
+
+| | Value (M4, measured with `python -m tinyserve.profiling`) |
+|---|---|
+| Weight bytes a decode step reads (fp32, CPU) | 538 MB |
+| M4 memory bandwidth (spec, roughly) | ~120 GB/s |
+| **Roofline floor** (bytes ÷ bandwidth) | **~4.5 ms** |
+| What we measure | **12.3–14 ms**, 99% of it inside `model.forward` |
+| Same on the M4 GPU (fp16, 269 MB → floor ~2.2 ms) | ~12–18 ms |
+
+We're at **3× the floor on the CPU and 5–8× on the GPU**. The math isn't the problem (decode does about 2 FLOPs per weight byte), and neither is bandwidth. Something else eats the time. This module teaches you to **see** where time goes, then to write the code that takes it back: CUDA and Triton kernels, kernel fusion and CUDA graphs.
+
+<KeyIdea>
+A GPU is only fast when it's busy. Small-batch decode is a stream of a thousand tiny kernels, and for most of that time the GPU is idle, waiting for the CPU to launch the next one. Profilers show you the gaps. Fusion and CUDA graphs close them.
+</KeyIdea>
+
+## The GPU execution model in 5 minutes
+
+You write a **kernel**: a function that runs once per **thread**. You launch it over a **grid** of **thread blocks**:
+
+```text
+kernel<<<grid, block>>>(args)           e.g. <<<262144, 256>>>  →  67M threads
+
+grid ─┬─ block 0 ─┬─ warp 0  = threads 0..31   ← executes in lockstep (SIMT)
+      │           ├─ warp 1  = threads 32..63
+      │           └─ ...
+      ├─ block 1        ← each block runs on ONE SM, start to finish
+      └─ ...            ← blocks are independent: any order, any SM
+```
+
+| Concept | What it is | Why you care |
+|---|---|---|
+| **SM** (streaming multiprocessor) | The GPU's "core". T4: 40, A100: 108, H100: 132 | Fewer than ~1 block per SM = idle hardware |
+| **Warp** | 32 threads executing the same instruction | Divergent `if`s inside a warp run both branches. Memory accesses are issued per warp |
+| **Block** | Up to 1,024 threads sharing **shared memory** and `__syncthreads()` | The unit of cooperation and of scheduling |
+| **Occupancy** | Resident warps per SM ÷ the max | GPUs hide memory latency by switching warps. Too few warps and they stall |
+| **Tensor cores** | Matrix-multiply units (FP16/BF16/FP8/TF32) | 8–16× the FLOPs of the regular cores. cuBLAS/cuDNN use them; naive kernels don't |
+
+The trick that makes GPUs fast is **latency hiding**. A global-memory load takes ~400–800 cycles. Instead of waiting, the SM switches to another warp whose data is ready. Enough warps in flight and the memory system stays saturated.
+
+## The memory hierarchy
+
+| Level | Size (H100 / T4) | Bandwidth | Latency | Scope |
+|---|---|---|---|---|
+| Registers | 256 KB per SM | ~ | 1 cycle | one thread |
+| Shared memory / L1 | up to 228 KB per SM / 64 KB | ~10–30 TB/s aggregate | ~30 cycles | one block |
+| L2 cache | 50 MB / 4 MB | ~5–10 TB/s | ~200 cycles | whole GPU |
+| HBM / GDDR (global) | 80 GB / 16 GB | 3.35 TB/s / 320 GB/s | ~500 cycles | whole GPU + host copies |
+
+Every performance technique in this module is about **moving fewer bytes through the slow levels**:
+
+- **Coalescing:** make each warp's 32 loads hit one contiguous chunk, so the memory system does 1 transaction, not 32.
+- **Tiling:** load a block of data into shared memory once and reuse it many times.
+- **Fusion:** keep intermediates in registers instead of writing them to HBM and reading them back.

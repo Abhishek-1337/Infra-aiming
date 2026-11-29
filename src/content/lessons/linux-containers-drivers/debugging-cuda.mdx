@@ -1,0 +1,37 @@
+## Debugging checklist: "CUDA not available"
+
+Work from the bottom of the stack up:
+
+1. **Host:** does `nvidia-smi` work on the host? If not, the driver is missing or broken (common after a kernel upgrade). Reinstall the driver or reboot.
+2. **Container:** did you pass `--gpus all` (or the Kubernetes resource request)? Does `nvidia-smi` work inside?
+3. **Visibility:** is `CUDA_VISIBLE_DEVICES` set to something empty or wrong?
+4. **Versions:** is `torch.version.cuda` higher than the driver's max CUDA version? Is `torch.version.cuda` `None` (you installed a CPU-only wheel)?
+5. **Resources:** is another process holding the GPU? Check `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`. Is the GPU in an error state (Xid errors in `dmesg`)?
+
+<PyRunner
+  title="Exercise: write a compatibility checker"
+  code={`# Given a driver's max CUDA version and a list of images / wheels,
+# decide which will run. Fill in compatible().
+
+def parse(v):
+    major, minor = v.split(".")[:2]
+    return int(major), int(minor)
+
+def compatible(driver_max_cuda, runtime_cuda):
+    # TODO: return True if a runtime built for runtime_cuda can run
+    # on a driver whose max supported CUDA is driver_max_cuda.
+    # Start with the simple rule: runtime <= driver max.
+    return parse(runtime_cuda) <= parse(driver_max_cuda)
+
+driver = "12.4"
+for name, rt in [("torch cu118", "11.8"), ("torch cu121", "12.1"),
+                 ("vllm image (cu124)", "12.4"), ("new image (cu128)", "12.8"),
+                 ("future (cu130)", "13.0")]:
+    ok = compatible(driver, rt)
+    print(f"{name:22} needs {rt:5} -> {'OK' if ok else 'FAIL: upgrade the driver'}")
+
+# Stretch: NVIDIA 'minor version compatibility' lets many 12.x apps run on
+# any 12.x driver (>= 525) unless they use newer features or PTX JIT.
+# Add a 'maybe' outcome for same-major, newer-minor cases.
+`}
+/>

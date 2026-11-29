@@ -1,0 +1,78 @@
+## RAG infrastructure
+
+Retrieval-augmented generation adds a search system next to your LLM. From an infra point of view, it's three services and a pipeline:
+
+1. **Ingestion pipeline (batch).** Load documents → split into chunks (e.g. 300–800 tokens with overlap) → embed each chunk → write vectors + text + metadata to a vector store. Re-run on change.
+2. **Embedding server.** A small encoder model (e.g. `BAAI/bge-small-en-v1.5`, 384 dims; larger models use 768–4096 dims). Serve it with **Hugging Face TEI** (text-embeddings-inference) or vLLM's pooling/embedding mode. Embedding models are small and fast; one GPU (or even CPU) handles a lot.
+3. **Vector database.** Stores vectors and does approximate nearest neighbor (ANN) search. **pgvector** (Postgres extension, great if you already run Postgres), **Qdrant**, **Milvus**, **Weaviate**, OpenSearch/Elasticsearch.
+4. **Query path (online).** Embed the question → top-k search → optional **reranker** (a cross-encoder that rescores, e.g. top 50 → best 5) → build the prompt → call the LLM through the gateway.
+
+### Sizing a vector store
+
+Raw vector memory is `num_vectors × dims × 4 bytes` (float32), plus index overhead (HNSW adds roughly 10–50%, depending on settings).
+
+| Chunks | Dims | Raw vectors |
+|---|---|---|
+| 1M | 384 | ~1.5 GB |
+| 10M | 1024 | ~41 GB |
+| 100M | 1024 | ~410 GB (needs quantization, disk-based indexes or sharding) |
+
+Most vector DBs support scalar or binary **quantization** of vectors (same idea as module 05) to cut this 4–32×.
+
+### Exact vs approximate search
+
+Exact search compares the query with every vector: perfect recall, but linear in the number of vectors. **ANN indexes** (HNSW graphs, IVF clusters) look at only a fraction of vectors and trade a little recall for a lot of speed. The knobs (`ef_search` in HNSW, `nprobe` in IVF) let you pick the point on that curve. Try it:
+
+<PyRunner
+  title="Brute-force vs IVF approximate search: recall vs work"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+rng = np.random.default_rng(0)
+
+N, D, K = 20000, 64, 10
+# fake "embeddings" with some cluster structure, L2-normalised for cosine similarity
+centers = rng.normal(size=(50, D))
+X = centers[rng.integers(0, 50, N)] + 0.6 * rng.normal(size=(N, D))
+X /= np.linalg.norm(X, axis=1, keepdims=True)
+queries = X[rng.choice(N, 100, replace=False)] + 0.1 * rng.normal(size=(100, D))
+queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+
+def exact(q):
+    return np.argsort(-(X @ q))[:K]
+
+# --- IVF index: k-means into C lists, search only the nprobe closest lists ---
+C = 100
+cent = X[rng.choice(N, C, replace=False)].copy()
+for _ in range(8):
+    assign = np.argmax(X @ cent.T, axis=1)
+    for c in range(C):
+        members = X[assign == c]
+        if len(members):
+            v = members.mean(0)
+            cent[c] = v / np.linalg.norm(v)
+assign = np.argmax(X @ cent.T, axis=1)
+lists = [np.where(assign == c)[0] for c in range(C)]
+
+def ivf(q, nprobe):
+    probe = np.argsort(-(cent @ q))[:nprobe]
+    cand = np.concatenate([lists[c] for c in probe])
+    best = cand[np.argsort(-(X[cand] @ q))[:K]]
+    return best, len(cand)
+
+truth = [set(exact(q)) for q in queries]
+print("nprobe  recall@10  vectors scanned (of", N, ")")
+for nprobe in [1, 2, 4, 8, 16, 32]:
+    rec, work = [], []
+    for q, t in zip(queries, truth):
+        got, n = ivf(q, nprobe)
+        rec.append(len(t & set(got)) / K)
+        work.append(n)
+    print(f"{nprobe:6d}  {np.mean(rec):9.3f}  {np.mean(work):10.0f}  ({np.mean(work)/N:.1%})")
+# Try: fewer clusters (C=20) or more noise (0.6 -> 1.0). How does the recall/work curve move?
+`}
+/>
+
+<Callout type="tip" title="RAG quality is mostly not an infra problem, until it is">
+Chunking, embedding model choice and reranking decide answer quality far more than which vector DB you pick. Your infra job: make re-indexing cheap and repeatable, keep embedding model versions consistent (a query embedded with model B can't search vectors from model A), and watch retrieval latency, which is added straight onto TTFT.
+</Callout>

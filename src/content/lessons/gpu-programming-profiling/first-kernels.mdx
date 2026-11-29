@@ -1,0 +1,153 @@
+## Your first kernel
+
+```cuda
+__global__ void vector_add(const float* a, const float* b, float* c, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;   // my global thread index
+  if (i < n) c[i] = a[i] + b[i];                    // guard: the grid may overshoot n
+}
+
+int threads = 256;
+int blocks = (n + threads - 1) / threads;           // round up
+vector_add<<<blocks, threads>>>(a, b, c, n);
+```
+
+One addition per 12 bytes moved, so this kernel is a pure **bandwidth benchmark**. A good GPU runs it at 80–90% of the spec-sheet bandwidth. The full program, with timing via `cudaEvent` and a `cudaMemcpy` device-to-device reference, is in `tinyserve/tinyserve/kernels/cuda/vector_add.cu`.
+
+## Coalescing: the same math, 10× the speed
+
+Inside a warp, the hardware merges the 32 threads' addresses into as few 32-byte **sectors** as possible:
+
+```text
+coalesced  (thread i reads a[i]):        32 × 4 B = 128 B → 4 sectors,  100% useful
+strided    (thread i reads a[i * 1024]): 32 sectors × 32 B = 1024 B,    12.5% useful
+```
+
+In matrix multiply this is the difference between mapping `threadIdx.x` to a **column** of C (neighbouring threads read neighbouring elements of B) and mapping it to a **row** (neighbouring threads read elements a whole row apart). Predict how much it matters, then count:
+
+<PyRunner
+  title="Count memory transactions per warp"
+  code={`
+# How many 32-byte sectors does one warp touch? (float32 = 4 bytes)
+SECTOR = 32
+
+def sectors(addresses):
+    return len({a // SECTOR for a in addresses})
+
+def warp_access(stride_elems, elem_bytes=4):
+    addrs = [t * stride_elems * elem_bytes for t in range(32)]
+    s = sectors(addrs)
+    useful = 32 * elem_bytes
+    return s, s * SECTOR, useful / (s * SECTOR)
+
+print("stride  sectors  bytes moved  efficiency")
+for stride in [1, 2, 4, 8, 32, 1024]:
+    s, moved, eff = warp_access(stride)
+    print(f"{stride:>6}  {s:>7}  {moved:>11}  {eff:>9.0%}")
+
+# Tiling: global-memory loads for an N x N matmul
+N, TILE = 2048, 32
+naive = 2 * N**3              # every multiply-add loads one A and one B element
+tiled = 2 * N**3 // TILE      # each loaded element is reused TILE times from shared memory
+print()
+print(f"naive matmul global loads: {naive/1e9:.1f} G floats = {naive*4/1e9:.0f} GB")
+print(f"tiled (TILE={TILE}):        {tiled/1e9:.2f} G floats = {tiled*4/1e9:.1f} GB")
+# Try: TILE = 16 or 64. What limits how big a tile can be? (hint: shared memory per block)
+`}
+/>
+
+(Caches soften the naive numbers in practice. That's why the measured gap is smaller than this count suggests. The direction is right.)
+
+## Shared-memory tiling
+
+The tiled kernel has each block load a `32×32` tile of A and of B into `__shared__` memory, `__syncthreads()`, then has every thread do 32 multiply-adds from the fast copy:
+
+```cuda
+__shared__ float As[TILE][TILE], Bs[TILE][TILE];
+for (int t = 0; t < N / TILE; t++) {
+  As[ty][tx] = A[row * N + t * TILE + tx];     // each thread loads ONE element (coalesced)
+  Bs[ty][tx] = B[(t * TILE + ty) * N + col];
+  __syncthreads();                              // the whole tile is now in shared memory
+  for (int k = 0; k < TILE; k++) acc += As[ty][k] * Bs[k][tx];
+  __syncthreads();                              // don't overwrite while others still read
+}
+```
+
+cuBLAS goes several steps further: register tiling, vectorized loads, double buffering, and above all **tensor cores**. That's why you'll call cuBLAS for GEMMs and write custom kernels for the glue *around* them.
+
+<Lab id="gpu-programming-profiling-cuda" title="CUDA C: vector add, then three matmuls against cuBLAS" level="intermediate" time="60 min" env="any NVIDIA GPU with nvcc: Colab/Kaggle T4 (free) works">
+
+<NoGpu title="Read, predict, and count instead">
+
+Colab's free T4 is the easiest route: `nvcc` is preinstalled, and you run everything from cells with `!`. Without any GPU:
+
+1. Read `vector_add.cu` and `matmul.cu` and write down, for each matmul kernel, which array accesses are coalesced.
+2. Use the transaction counter above to predict the ratio between the uncoalesced and coalesced kernels, and between naive and tiled.
+3. Compare your predictions with the expected T4 ranges in the solution. The programs use only the CUDA runtime and cuBLAS, so when you do get 30 minutes on a GPU, the lab runs unchanged.
+
+</NoGpu>
+
+<Step n={1} title="Get the code onto the GPU machine">
+
+```bash
+# Colab cell (prefix with !), or a shell on a GPU box
+git clone <your-fork-of-this-guide> && cd <repo>/tinyserve/tinyserve/kernels/cuda
+nvidia-smi --query-gpu=name,memory.total --format=csv
+nvcc --version
+```
+
+No repo? Copy the two `.cu` files from the guide's `tinyserve/tinyserve/kernels/cuda/` folder.
+
+</Step>
+
+<Step n={2} title="Vector add: how close to peak bandwidth?">
+
+```bash
+make vector_add ARCH=sm_75     # sm_75 = T4, sm_80 = A100, sm_89 = L4/4090, sm_90 = H100
+./vector_add                   # 64M floats
+./vector_add 67108864 32       # 32 threads per block
+./vector_add 67108864 1024
+./vector_add 1024              # tiny n
+```
+
+Write down GB/s for each, plus the spec-sheet bandwidth (T4: 320 GB/s).
+
+</Step>
+
+<Step n={3} title="Matmul: uncoalesced vs coalesced vs tiled vs cuBLAS">
+
+```bash
+make matmul ARCH=sm_75
+./matmul 1024
+./matmul 2048
+./matmul 4096 3
+```
+
+Compute each kernel's percentage of the GPU's FP32 peak (T4: ~8 TFLOP/s FP32 without tensor cores).
+
+</Step>
+
+<Hint>
+
+For the tiny `n=1024` vector add, the "bandwidth" collapses. The kernel takes a few microseconds, and you're mostly measuring launch latency. Keep that number: it's the same effect that hurts LLM decode.
+
+</Hint>
+
+<Solution>
+
+Expected ballpark on a **T4** (not measured by us; your numbers will differ):
+
+| Kernel | Expected |
+|---|---|
+| vector_add, 256 threads | ~220–270 GB/s (70–85% of 320) |
+| cudaMemcpy D2D | similar or slightly higher |
+| vector_add, n = 1024 | a few GB/s: launch-bound |
+| matmul naive, uncoalesced | ~50–200 GFLOP/s |
+| matmul naive, coalesced | ~400–900 GFLOP/s |
+| matmul tiled | ~800–1,800 GFLOP/s |
+| cuBLAS sgemm | ~4,000–5,000 GFLOP/s |
+
+The two naive kernels do **identical arithmetic**, and only the thread-to-data mapping differs. Tiling helps more on larger N. cuBLAS stays 2–5× ahead of a simple tiled kernel, which is why inference engines call it (or CUTLASS) for GEMMs. Max error is around `1e-3` against cuBLAS because of different summation order in FP32, which is fine.
+
+</Solution>
+
+</Lab>

@@ -1,0 +1,22 @@
+## What's different about observing LLM services
+
+A normal web service has one latency number per request. An LLM service streams, so a single request has a **time to first token**, a **rhythm** of tokens after that, and a total duration that depends mostly on how much the model decided to say. A 30-second request can be perfectly healthy; a 3-second one can be broken.
+
+The GPU adds its own traps: "GPU utilization 100%" can mean the GPU is doing almost nothing useful, and a GPU can quietly fall off the bus with an XID error while the pod looks fine.
+
+<KeyIdea>
+Measure in four layers: **what users feel** (TTFT, ITL, errors), **what the engine is doing** (queue, batch, KV cache), **what the GPU is doing** (memory, SM activity, power, errors), and **what it costs** (tokens/s per GPU). Alert on the first layer; debug with the other three.
+</KeyIdea>
+
+## Layer 1: user-facing signals and SLOs
+
+| Signal | Why it matters | Example SLO |
+|---|---|---|
+| TTFT | "Is it thinking?" Queueing + prefill | p95 under 1 s for chat |
+| ITL / TPOT | Reading speed while streaming | p95 under 60 ms |
+| Error rate | 5xx, timeouts, aborted streams, OOM-rejected requests | 99.5% success |
+| Output tokens/request | Detects truncated or runaway generations | Alert on sudden shifts |
+
+Write SLOs **per workload**: a code-completion endpoint needs TTFT under ~300 ms, a batch summarization job may not care about TTFT at all.
+
+Don't set an SLO on total request latency for chat: it's mostly a function of output length, which you don't control.

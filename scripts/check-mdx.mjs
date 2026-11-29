@@ -1,13 +1,15 @@
-// Usage: node scripts/check-mdx.mjs [slug ...]  — compiles MDX files and reports syntax errors.
+// Usage: node scripts/check-mdx.mjs [module/lesson ...]  — compiles lesson MDX files and reports syntax errors.
 import { compile } from "@mdx-js/mdx";
 import remarkGfm from "remark-gfm";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
-const dir = path.join(process.cwd(), "src/content/modules");
+const dir = path.join(process.cwd(), "src/content/lessons");
 const known = new Set(["Callout","Curiosity","GoDeeper","Hint","KeyIdea","NoGpu","Project","Solution","Step","Lab","Notebook","Quiz","PyRunner","VramCalculator","DecodeSpeedSim","BatchingSim","QuantExplorer","ParallelismViz","CostCalculator","CapacitySim","TrainingMemoryCalc"]);
 const args = process.argv.slice(2);
-const files = args.length ? args.map((s) => (s.includes("/") ? path.relative(dir, path.resolve(s)) : `${s}.mdx`)) : (await readdir(dir)).filter((f) => f.endsWith(".mdx"));
+const files = args.length
+  ? args.map((s) => (s.endsWith(".mdx") ? path.relative(dir, path.resolve(s)) : `${s}.mdx`))
+  : (await readdir(dir, { recursive: true })).filter((f) => f.endsWith(".mdx")).sort();
 let failed = 0;
 for (const f of files) {
   const src = await readFile(path.join(dir, f), "utf8");

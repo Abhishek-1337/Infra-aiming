@@ -1,0 +1,58 @@
+<Notebook id="serving-performance-notes" prompt="Your knee point (req/s), max throughput, p99 TTFT at 80% of the knee, and what each knob did:" />
+
+<Curiosity>
+
+- vLLM reports "maximum concurrency" at startup. Push concurrency well past that number. What do preemption metrics and latency do? Is it graceful or a cliff?
+- Run the same benchmark with `--random-input-len 4000 --random-output-len 50` (RAG-like) and then `50 / 1000` (generation-heavy). Which one is compute-bound? Use the decode-speed simulator from module 03 to explain.
+- Try `--enforce-eager` (disables CUDA graphs). How much does ITL at batch 1 change? Why would a "graph" make small batches faster?
+- SGLang and vLLM have near-identical CLIs. Benchmark both on the same model and workload. Is the winner the same at concurrency 1 and 64?
+
+</Curiosity>
+
+<Quiz
+  id="serving-performance"
+  questions={[
+    {
+      q: "Why does continuous batching beat static batching so dramatically in real traffic?",
+      options: ["It uses a faster attention kernel", "Output lengths vary widely, so static batches leave slots idle waiting for the longest request", "It runs prefill on the CPU", "It compresses the KV cache"],
+      answer: 1,
+      explain: "With equal lengths the gain mostly vanishes. Refilling freed slots each step keeps the GPU busy."
+    },
+    {
+      q: "PagedAttention mainly improves…",
+      options: ["FLOPs per token", "KV cache memory efficiency, so more sequences fit in a batch", "Tokenizer speed", "Network latency"],
+      answer: 1,
+      explain: "Allocating KV in small blocks on demand removes fragmentation and over-reservation, which raises the achievable batch size."
+    },
+    {
+      q: "Your system prompt starts with 'Current time: 14:03:22'. What happens to prefix caching?",
+      options: ["Nothing, caching is semantic", "It still hits for everything after the timestamp", "It almost never hits, because the prefix differs at the very first block", "The engine strips timestamps automatically"],
+      answer: 2,
+      explain: "Prefix caches match exact token prefixes. Put volatile content at the end."
+    },
+    {
+      q: "Speculative decoding is most useful when…",
+      options: ["The GPU is saturated at very high batch sizes", "Concurrency is low and decode is memory-bound, leaving compute idle", "Prompts are very long and outputs are 1 token", "You use CPU inference only"],
+      answer: 1,
+      explain: "Verification of k drafted tokens costs about one weight read; that's only free when compute is idle."
+    },
+    {
+      q: "Goodput is…",
+      options: ["Throughput measured in requests instead of tokens", "Throughput counting only requests that met the latency SLO", "Throughput minus prefill tokens", "Peak throughput at batch size 1"],
+      answer: 1,
+      explain: "A server can show huge throughput while most users wait seconds. Goodput keeps you honest."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "Efficient Memory Management for LLM Serving with PagedAttention (vLLM paper)", url: "https://arxiv.org/abs/2309.06180", type: "paper", note: "The KV cache paging idea, with clear figures." },
+    { title: "Orca: A Distributed Serving System for Transformer-Based Generative Models", url: "https://www.usenix.org/conference/osdi22/presentation/yu", type: "paper", note: "Where iteration-level (continuous) batching comes from." },
+    { title: "Fast Inference from Transformers via Speculative Decoding", url: "https://arxiv.org/abs/2211.17192", type: "paper", note: "The original speculative decoding paper, short and readable." },
+    { title: "vLLM documentation", url: "https://docs.vllm.ai/", type: "docs", note: "Engine arguments, optimization and tuning guide, metrics." },
+    { title: "SGLang documentation", url: "https://docs.sglang.ai/", type: "docs", note: "RadixAttention and an alternative take on the same problems." },
+    { title: "Anyscale: How continuous batching enables 23x throughput", url: "https://www.anyscale.com/blog/continuous-batching-llm-inference", type: "blog", note: "Well-illustrated explanation with benchmarks." },
+    { title: "GuideLLM", url: "https://github.com/vllm-project/guidellm", type: "repo", note: "Load-sweep benchmarking against SLOs." }
+  ]}
+/>

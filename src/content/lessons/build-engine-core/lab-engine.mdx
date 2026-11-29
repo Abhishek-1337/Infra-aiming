@@ -1,0 +1,65 @@
+<Lab id="build-engine-core-engine" title="The engine: continuous batching + streaming server + bench" level="advanced" time="3–4 h" env="laptop CPU, Apple Silicon or Colab T4">
+
+<Step n={1} title="sequence.py, kv_cache.py (contiguous), scheduler.py, engine.py">
+
+Follow the design above: a `Sequence` with `num_computed_tokens`, a `ContiguousKVCache` with a slot pool and fixed regions, a scheduler with a token budget and a pluggable `Policy` (FCFS for now), and an `LLMEngine` with `add_request`, `step` and `has_unfinished`.
+
+</Step>
+
+<Step n={2} title="Extend your correctness test">
+
+Run 6 different prompts **together** through the engine and compare each against HF one at a time. Then rerun with `max_num_batched_tokens=7`, which forces prompts to be split across steps, and with `max_num_seqs=1`. All three must match exactly.
+
+</Step>
+
+<Step n={3} title="server.py and bench.py">
+
+Write the background-thread engine loop, `/v1/completions` and `/v1/chat/completions` with `stream: true`, `/v1/models` and `/health`. Then write a load generator that keeps N requests in flight and records TTFT, the gaps between chunks (ITL) and end-to-end time. Report p50, p95 and p99.
+
+</Step>
+
+<Step n={4} title="Measure">
+
+```bash
+python -m tinyserve.server --kv-cache contiguous --max-num-seqs 16 --port 8000
+for c in 1 4 16; do
+  python -m tinyserve.bench --base-url http://localhost:8000/v1 --num-prompts 96 \
+    --concurrency $c --input-len 128 --output-len 64
+done
+```
+
+</Step>
+
+<Hint title="Hint: the server hangs or one client blocks everyone">
+
+- Calling `engine.step()` inside an `async def` handler blocks the event loop. Run it in a thread.
+- `asyncio.Queue` is not thread-safe. The engine thread must use `loop.call_soon_threadsafe(q.put_nowait, out)`.
+- If an idle engine thread spins at 100% CPU, block on the inbox with a timeout when there's no work.
+
+</Hint>
+
+<Solution>
+
+The reference is `tinyserve/` (`engine.py`, `scheduler.py`, `server.py`, `bench.py`), and `pytest -q` runs 18 tests. M4 CPU, paged cache, 128-word prompts, 64 output tokens:
+
+| Concurrency | Output tok/s | TTFT p50 | ITL p50 / p95 |
+|---|---|---|---|
+| 1 | 74 | 49 ms | 12.8 / 13.8 ms |
+| 4 | 145 | 150 ms | 24.5 / 29.9 ms |
+| 16 | 308 | 324 ms | 40.8 / 113 ms |
+
+Read it like a serving engineer: 16× the users gives 4.2× the throughput, while each user's token gaps get 3.2× longer. On a CPU the "free" batching headroom is small. On a GPU it's much larger, which you'll see in module 08.
+
+</Solution>
+
+</Lab>
+
+<Project stage="07" title="Checkpoint: tag it">
+
+Commit and `git tag stage-07-continuous-batching`. In `RESULTS.md`, record:
+
+- your stage 0/1/2 numbers
+- the concurrency 1/4/16 table
+- one paragraph on why throughput grew less than linearly with concurrency on your hardware
+
+</Project>

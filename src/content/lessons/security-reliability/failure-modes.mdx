@@ -1,0 +1,76 @@
+## Reliability: how LLM services actually fail
+
+GPU services fail in ways web services don't. The common ones:
+
+| Failure | Symptom | Mitigation |
+|---|---|---|
+| **GPU OOM** at startup | Pod crash-loops right after loading weights | Leave headroom (`--gpu-memory-utilization` 0.85–0.9), right-size `--max-model-len` |
+| **KV cache exhaustion** under load | Requests queue or get preempted; latency spikes | Limit concurrency (`--max-num-seqs`), shed load at the gateway, scale out |
+| **Slow cold start** | New replica takes 3–10 min (pull image, download weights, load, compile) | Pre-pull images, local or cached weights, readiness probes, scale early |
+| **Xid errors / GPU falls off the bus** | `nvidia-smi` hangs or errors; `dmesg` shows Xid codes | Node health checks (DCGM), cordon and drain, replace the node |
+| **ECC / thermal / power issues** | Silent slowdowns, throttling | Alert on DCGM clock throttle reasons and ECC counters |
+| **Runaway generation** | A few requests hog the batch for minutes | Hard `max_tokens`, request timeouts, stop sequences |
+| **Retry storms** | A brief slowdown triggers client retries that double load | Exponential backoff with jitter, retry budgets, circuit breakers |
+| **Bad deploy** | New model version is worse or slower | Canary or shadow traffic, automatic rollback on SLO burn |
+
+<Callout type="info" title="Graceful degradation ladder">
+When overloaded, degrade in steps instead of falling over: (1) queue briefly, (2) reduce `max_tokens` for low-priority traffic, (3) route to a smaller model or an external API fallback, (4) return a fast `429` with `Retry-After`. A quick "try again" beats a 90-second timeout.
+</Callout>
+
+## Retries, backoff and circuit breakers
+
+The most damaging reliability bug in LLM systems is usually in the *client*. A 30-second request that times out and gets retried three times immediately quadruples the load on an already overloaded server. Play with it:
+
+<PyRunner
+  title="Retry storm simulator"
+  code={`
+import random
+random.seed(1)
+
+CAPACITY = 100          # requests/tick the server can finish
+BASE_LOAD = 80          # new requests per tick (80% utilization)
+BLIP = range(20, 25)    # ticks where capacity drops to 50% (a slow node)
+
+def simulate(policy, ticks=80):
+    pending_retries = {}   # tick -> number of retries scheduled then
+    failures_in_row = 0
+    breaker_open_until = -1
+    log = []
+    for t in range(ticks):
+        cap = CAPACITY // 2 if t in BLIP else CAPACITY
+        offered = BASE_LOAD + pending_retries.pop(t, 0)
+        if policy == "breaker" and t < breaker_open_until:
+            offered = BASE_LOAD // 2     # breaker open: shed half, fail fast
+        served = min(offered, cap)
+        failed = offered - served
+        failures_in_row = failures_in_row + 1 if failed > 0 else 0
+        if policy == "breaker" and failures_in_row >= 3:
+            breaker_open_until = t + 5
+        # schedule retries for failed requests
+        for _ in range(failed):
+            if policy == "immediate":
+                delay = 1
+            elif policy in ("backoff", "breaker"):
+                attempt = random.randint(1, 3)
+                delay = int(2 ** attempt * random.uniform(0.5, 1.5)) + 1   # jitter
+            else:
+                continue          # no retries
+            pending_retries[t + delay] = pending_retries.get(t + delay, 0) + 1
+        log.append((t, offered, served, failed))
+    return log
+
+for policy in ["none", "immediate", "backoff", "breaker"]:
+    log = simulate(policy)
+    total_failed = sum(f for _, _, _, f in log)
+    peak = max(o for _, o, _, _ in log)
+    recovered = next((t for t, o, s, f in log if t > 25 and f == 0), None)
+    print(f"{policy:>10}: peak offered load {peak:4d}/tick, failed {total_failed:5d}, recovered at tick {recovered}")
+`}
+/>
+
+Questions to answer by editing the code:
+
+- Why does `immediate` retrying keep failing after the 5-tick blip has ended, and fail ~6× more requests than not retrying at all? Raise `BASE_LOAD` to 95 and watch it get much worse. (This is a *metastable failure*.)
+- The breaker's "failed" count looks great, but it sheds half the traffic while open without counting it. Add a `shed` counter. Is it still the winner?
+- Set `BASE_LOAD = 60`. Does the retry storm still happen? What does that say about running at high utilization?
+- Add a **retry budget**: retries can't exceed 10% of new requests per tick. How does it compare to the circuit breaker?

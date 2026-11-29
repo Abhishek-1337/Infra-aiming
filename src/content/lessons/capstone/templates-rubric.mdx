@@ -1,0 +1,91 @@
+## Stretch goals
+
+Pick any that interest you. Each is a good blog post on its own.
+
+- **Quantization shoot-out:** BF16 vs FP8 vs AWQ INT4 of the same model on the same GPU: throughput, memory, and a small quality eval (`lm-evaluation-harness` on one or two tasks).
+- **Prefix caching for RAG:** build a toy RAG flow with a long shared system prompt; measure TTFT with and without `--enable-prefix-caching`.
+- **Speculative decoding:** add a draft model or n-gram speculation; when does it help and when does it hurt?
+- **Engine bake-off:** vLLM vs SGLang (vs TensorRT-LLM if you're brave) on the same workload.
+- **Multi-LoRA tenancy:** serve 10 adapters on one base; measure the throughput cost of mixed-adapter batches.
+- **Scale to zero:** KEDA with `minReplicaCount: 0` and a request-buffering proxy; measure cold-start latency.
+- **Chaos day:** run the module 18 failure drills against your platform and write the runbook.
+- **Fine-tune and ship:** train a LoRA adapter (module 19), gate it with an eval, deploy it via the gateway behind a canary.
+
+## Templates
+
+### Design doc
+
+```markdown
+# <platform-name>: design doc
+
+## 1. Goal and non-goals
+- Who uses it, for what, how much traffic (peak req/s, token shape in:out)
+- Non-goals (what you deliberately did not build)
+
+## 2. Requirements
+- SLOs: TTFT p95 < ___ ms, inter-token latency p95 < ___ ms, availability ___
+- Budget: $___ / month
+- Constraints: data residency, model licenses, GPU availability
+
+## 3. Architecture
+- Diagram
+- Components and why each was chosen (engine, gateway, orchestration, storage)
+- Alternatives considered and why rejected
+
+## 4. Capacity plan
+- Per-replica goodput (measured), replicas at peak, N+1, scaling signal
+- Memory plan: weights / KV cache / headroom per GPU
+
+## 5. Reliability and security
+- Failure modes and mitigations (top 5)
+- Auth, quotas, network policy, model supply chain, logging policy
+
+## 6. Cost
+- $/1M tokens at expected utilization; break-even vs API
+
+## 7. Open questions and future work
+```
+
+### Benchmark report
+
+```markdown
+# Benchmark: <model> on <gpu> with <engine version>
+
+## Setup
+- Hardware: GPU model x count, driver, CUDA, interconnect
+- Software: engine + version, flags (copy the exact command)
+- Model: repo + revision, precision/quantization, max context
+- Workload: dataset or random, input/output token distribution, request rate(s)
+
+## Results
+| Request rate | Throughput (out tok/s) | TTFT p50/p95 | ITL p50/p95 | Errors |
+|---|---|---|---|---|
+
+- Goodput at SLO (TTFT p95 < X, ITL p95 < Y): ___ out tok/s at ___ req/s
+- Charts: latency vs load (knee marked), GPU util and KV cache usage over time
+
+## Prediction vs measurement
+- What the simulators predicted, what you measured, explanation of the gap
+
+## Conclusions
+- What limits performance (memory bandwidth? KV capacity? prefill? network?)
+- What you'd change next and the expected effect
+```
+
+## Self-review rubric
+
+Score yourself 0–2 on each line (0 = missing, 1 = partly, 2 = solid). 18+ out of 22 is a strong portfolio project.
+
+| Area | What "2" looks like |
+|---|---|
+| Reproducibility | One command or a short README deploys everything; versions pinned |
+| Correct sizing | Memory and capacity predictions written down *before* measuring, and gaps explained |
+| Benchmark rigor | Realistic token shapes, multiple load levels, percentiles not averages, exact flags recorded |
+| SLOs and observability | SLOs chosen with reasons; one dashboard answers "are we OK?"; one meaningful alert |
+| Scaling | Scales on a queue/concurrency signal; scale-out time measured |
+| Reliability | Graceful shutdown, readiness gating, fallback route, failure drills done |
+| Security | Engine not exposed; keys and token limits; pinned safetensors models; non-root containers |
+| Cost | $/1M tokens from measured goodput; honest self-host vs API recommendation |
+| Communication | Design doc a teammate could review; benchmark report a stranger could reproduce |
+| Engine understanding | tinyserve runs as a real backend; its gap to vLLM is measured and explained mechanism by mechanism |
+| Curiosity | At least one stretch goal or "I wondered why…" investigation written up |

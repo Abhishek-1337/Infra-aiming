@@ -1,0 +1,58 @@
+<Notebook id="gateways-rag-infra-notes" prompt="Gateway: what happened on fallback and on rate limit. RAG: embed / search / TTFT timings at 1× and 10× data:" />
+
+<Curiosity>
+
+- Swap pgvector in for Qdrant (`CREATE EXTENSION vector;` and an HNSW index with `vector_cosine_ops`). Same results? Same latency? What's the operational argument for each?
+- Your gateway counts tokens to enforce TPM. But each model has a different tokenizer. How could a limit of "10,000 tokens/min" mean different things on two backends?
+- Put a semantic cache in front of a support bot and ask "Can I return shoes bought in France?" then "Can I return shoes bought in Texas?". What similarity threshold would you trust?
+- Send a 20-turn conversation through round-robin vs a single sticky replica (vLLM metrics show prefix cache hits). How big is the difference in prefill tokens? (No GPU: run two `llama-server` replicas on CPU on different ports and compare the `timings` block in their responses, which reports how many prompt tokens were actually processed rather than reused from cache. On a CPU the difference shows up as seconds of TTFT.)
+
+</Curiosity>
+
+<Quiz
+  id="gateways-rag-infra"
+  questions={[
+    {
+      q: "Why rate-limit LLM traffic by tokens per minute and not only requests per minute?",
+      options: ["Tokens are easier to count", "Cost and GPU load scale with tokens; one huge request can cost as much as hundreds of small ones", "HTTP requires it", "It improves model accuracy"],
+      answer: 1,
+      explain: "RPM alone lets a single client with giant prompts eat the capacity."
+    },
+    {
+      q: "Why is round-robin load balancing weak for LLM servers?",
+      options: ["It's not supported by Kubernetes", "It ignores per-replica load and breaks prefix cache locality across turns of a conversation", "It encrypts traffic twice", "It only works for embeddings"],
+      answer: 1,
+      explain: "Load-aware and prefix-aware routing keep queues short and KV cache hits high."
+    },
+    {
+      q: "Roughly how much memory do raw float32 vectors take for 10M chunks with 1024 dims?",
+      options: ["~4 GB", "~41 GB", "~410 GB", "~4 TB"],
+      answer: 1,
+      explain: "10,000,000 × 1024 × 4 bytes ≈ 41 GB, before index overhead or vector quantization."
+    },
+    {
+      q: "You upgrade the embedding model but don't re-embed stored documents. What happens?",
+      options: ["Nothing; embeddings are universal", "Search quality collapses because queries and documents live in different vector spaces", "The vector DB auto-converts them", "Only latency changes"],
+      answer: 1,
+      explain: "Vectors from different models aren't comparable. Version your indexes with the embedding model."
+    },
+    {
+      q: "What's the main risk of a semantic response cache?",
+      options: ["It uses too much GPU", "It can return a cached answer to a question that is similar but materially different", "It breaks streaming", "It disables prefix caching"],
+      answer: 1,
+      explain: "Similarity isn't equivalence. Use exact caches by default; semantic caches only where wrong-but-close is acceptable."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "LiteLLM Proxy documentation", url: "https://docs.litellm.ai/docs/simple_proxy", type: "docs", note: "Config, virtual keys, budgets, fallbacks, routing strategies." },
+    { title: "Envoy AI Gateway", url: "https://aigateway.envoyproxy.io/", type: "docs", note: "Kubernetes Gateway API based alternative." },
+    { title: "Gateway API Inference Extension", url: "https://gateway-api-inference-extension.sigs.k8s.io/", type: "docs", note: "Load- and prefix-aware routing to model server pods." },
+    { title: "Hugging Face Text Embeddings Inference", url: "https://github.com/huggingface/text-embeddings-inference", type: "repo", note: "Fast embedding and reranker serving." },
+    { title: "pgvector", url: "https://github.com/pgvector/pgvector", type: "repo", note: "Vector search inside Postgres, HNSW and IVFFlat indexes." },
+    { title: "Qdrant documentation", url: "https://qdrant.tech/documentation/", type: "docs", note: "Collections, HNSW tuning, quantization, distributed mode." },
+    { title: "Efficient and robust ANN search using HNSW graphs", url: "https://arxiv.org/abs/1603.09320", type: "paper", note: "The index behind most vector databases." }
+  ]}
+/>

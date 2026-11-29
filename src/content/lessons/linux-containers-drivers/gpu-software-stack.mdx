@@ -1,0 +1,68 @@
+## Why this module exists
+
+Most "my model won't run" tickets aren't about models. They're about the GPU software stack: a driver that's too old, a container that can't see the GPU, a PyTorch wheel built for the wrong CUDA version, or a disk that filled up with 40 GB of weights. Learn the layers once and you'll fix these in minutes instead of hours.
+
+## The layers, from kernel to Python
+
+```text
+┌────────────────────────────────────────────┐
+│ Your app: vLLM, PyTorch, llama.cpp          │  pip / uv / container image
+├────────────────────────────────────────────┤
+│ CUDA libraries: cuBLAS, cuDNN, NCCL         │  shipped inside the wheel or image
+├────────────────────────────────────────────┤
+│ CUDA runtime (libcudart)                    │  shipped inside the wheel or image
+├────────────────────────────────────────────┤
+│ CUDA driver API (libcuda.so)                │  installed WITH the driver, on the host
+├────────────────────────────────────────────┤
+│ NVIDIA kernel driver (nvidia.ko)            │  host only, never in a container
+├────────────────────────────────────────────┤
+│ GPU hardware                                │
+└────────────────────────────────────────────┘
+```
+
+The key split: **the driver lives on the host, everything above it can live in your container or virtualenv.** That's why one host with one driver can run containers built with different CUDA versions.
+
+### The one compatibility rule you need
+
+The driver supports CUDA runtimes **up to** a certain version. `nvidia-smi` prints it in the top-right corner as `CUDA Version: 12.x`. That number is the *maximum* runtime the driver can handle, not what's installed.
+
+- Driver says `CUDA Version: 12.4`, your PyTorch wheel was built for `cu121`: ✅ works (older runtime, newer driver).
+- Driver says `CUDA Version: 12.2`, your image was built for CUDA 12.8: ❌ usually fails with `CUDA driver version is insufficient for CUDA runtime version`. (NVIDIA's "minor version compatibility" papers over some of this within a major version, but don't rely on it for new features.)
+
+<KeyIdea>
+New driver, old CUDA: fine. Old driver, new CUDA: broken. When in doubt, upgrade the host driver.
+</KeyIdea>
+
+### `nvcc` is not required
+
+`nvcc` is the CUDA *compiler*, part of the full CUDA Toolkit. You only need it to compile CUDA code (custom kernels, building some packages from source). Running PyTorch or vLLM from pip wheels doesn't need it, because the wheels bundle the runtime libraries. So "`nvcc --version` says 11.8 but `nvidia-smi` says 12.4" is normal and usually irrelevant.
+
+## Reading `nvidia-smi`
+
+```text
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 550.90.07              Driver Version: 550.90.07      CUDA Version: 12.4     |
+|-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|=========================================+========================+======================|
+|   0  NVIDIA L4                      On  |   00000000:00:03.0 Off |                    0 |
+| N/A   44C    P0             27W /   72W |   18000MiB /  23034MiB |     97%      Default |
++-----------------------------------------+------------------------+----------------------+
+```
+
+What matters day to day:
+
+- **Driver Version / CUDA Version**: the compatibility ceiling above.
+- **Memory-Usage**: how much VRAM is allocated. vLLM grabs ~90% at startup *on purpose*, so a "full" GPU is not a leak.
+- **GPU-Util**: the percentage of time *any* kernel was running. It is **not** "how hard the GPU is working". A tiny kernel running all the time shows 100%. You'll see why this misleads in module 02.
+- **Pwr:Usage/Cap**: a better rough signal of real work than GPU-Util. A GPU at 100% util but 30% of its power cap is probably memory-bound or idling between small kernels.
+- **Perf (P0–P12)**: power state. P0 is max performance.
+
+For scripts and monitoring, use the query interface instead of parsing the table:
+
+```bash
+nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu --format=csv
+nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
+nvidia-smi dmon -s pucm      # streaming: power, util, clocks, memory every second
+```

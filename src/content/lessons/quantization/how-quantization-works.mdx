@@ -1,0 +1,42 @@
+## Why quantize
+
+Recall from module 03: decode reads every weight for every token, so **fewer bytes per weight means proportionally faster decode** and more room for KV cache. Quantization stores numbers in fewer bits:
+
+| Llama 3.1 8B in… | Weights size | Fits on | Decode speed (batch 1, relative) |
+|---|---|---|---|
+| BF16 | ~16 GB | 24 GB GPU | 1× |
+| FP8 / INT8 | ~8 GB | 16 GB GPU | ~1.7–2× |
+| 4-bit (Q4, AWQ, GPTQ) | ~4.5–5 GB | 8 GB GPU, laptops | ~2.5–3.5× |
+
+And the cost: some loss of quality. The craft is knowing how much, for which model, on which task.
+
+<KeyIdea>
+Quantization is a trade: bits for quality. 8-bit is nearly free for most models. 4-bit is usually fine for chat, worth testing for reasoning and code. Below 4 bits, quality falls off a cliff for small models.
+</KeyIdea>
+
+## How it works: scales
+
+The simplest scheme, **symmetric absmax**, maps floats to integers with one scale:
+
+```text
+scale = max(|w|) / 127            # for INT8; 7 for INT4
+q     = round(w / scale)          # store this small integer
+w'    = q × scale                 # dequantize when computing
+```
+
+Two things make or break it:
+
+1. **Outliers.** One huge weight makes the scale huge, so every normal weight gets rounded to 0, ±1. LLMs have outlier features, especially in activations.
+2. **Granularity.** Using one scale per *group* of 32–128 weights instead of per tensor contains the damage from outliers. The cost: storing extra scales (16 bits per group of 128 adds 0.125 bits/weight). That's why "4-bit" models are really ~4.5 bits per weight.
+
+<Callout type="info" title="Predict first">
+In the explorer below, set 4 bits, per-tensor scale, and 2 outliers at 20× the standard deviation. What fraction of weights will round to zero? Guess, then look. Then switch to groups of 128.
+</Callout>
+
+<QuantExplorer />
+
+## What gets quantized
+
+- **Weight-only** (W4A16, W8A16): weights stored in low bits, dequantized to BF16 on the fly inside the matmul kernel. Great for decode (memory-bound). At large batch the dequantization work can make it *slower* than BF16 unless you have good kernels (vLLM uses Marlin/Machete kernels for this).
+- **Weights + activations** (W8A8 INT8 or FP8): the matmul itself runs in 8-bit on tensor cores, about 2× the FLOPs of BF16. Helps prefill and high-batch throughput too. FP8 needs Ada (L4, L40S, 4090) or Hopper/Blackwell hardware.
+- **KV cache** (FP8 KV): halves KV memory, so roughly 2× the concurrent tokens. In vLLM: `--kv-cache-dtype fp8`.

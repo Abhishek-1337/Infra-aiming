@@ -1,0 +1,21 @@
+<Lab id="capstone-m3-gateway" title="M3 · Gateway, second model and fallback" level="intermediate" time="2–3 h" env="your cluster from M2">
+
+<Step n={1} title="Add a second backend">
+
+Either a second small model, a LoRA adapter on the same base (`--enable-lora`), or an embedding server (TEI or vLLM embeddings). If GPU memory is tight, run two small models with lower `--gpu-memory-utilization` each on the same GPU, or put the second model on CPU with llama.cpp.
+
+</Step>
+
+<Step n={2} title="Put a gateway in front">
+
+Deploy LiteLLM proxy (or another OpenAI-compatible gateway). Configure: model aliases, two virtual keys with different token budgets or rate limits, and a fallback from your chat model to the small model (or an external API) on errors or timeouts.
+
+</Step>
+
+**Acceptance criteria**
+
+- Clients only talk to the gateway; the engines aren't exposed outside the cluster (NetworkPolicy)
+- Key A hits its limit and gets `429`; key B keeps working
+- Killing the main model's pod makes requests fall back instead of failing
+
+</Lab>

@@ -1,0 +1,89 @@
+<Lab id="serving-performance-knobs" title="Turn the knobs: prefix caching, max-num-seqs, speculative decoding" level="advanced" time="60–90 min" env="same GPU as the previous lab">
+
+<NoGpu title="Every knob has a free-T4 or CPU equivalent">
+
+**On a free T4:** all three steps work as written with `--dtype half` and `Qwen/Qwen2.5-0.5B-Instruct`. Restart the background server between variants with `!pkill -f "vllm serve"`.
+
+**On a laptop with llama-server**, the same ideas exist under different names (flags vary by build, so check `llama-server --help`):
+
+| vLLM knob | llama.cpp equivalent | What to look for |
+|---|---|---|
+| prefix caching | prompt cache per slot (`"cache_prompt": true` in the request, on by default in recent builds) and `--cache-reuse N` | The timing log shows far fewer prompt tokens evaluated on the 2nd+ request with the same 2k-token prefix |
+| `--max-num-seqs` | `-np N` (number of parallel slots) | Re-run your load test with `-np 1`, `-np 4`, `-np 16`: throughput vs per-request speed |
+| speculative decoding | `--model-draft` (`-md`) with a smaller GGUF of the same family | Draft acceptance stats in the log, tg speed on summarization vs creative prompts |
+
+Prefix caching is the most dramatic one on a CPU: prefill is slow there, so skipping 2,000 tokens of it is very visible in TTFT.
+
+</NoGpu>
+
+<Step n={1} title="Prefix caching on a shared-prompt workload">
+
+Write a small client that sends 200 requests which all start with the same ~2,000-token system prompt and end with a different short question. Measure median TTFT with prefix caching enabled and disabled:
+
+```bash
+vllm serve Qwen/Qwen2.5-1.5B-Instruct --enable-prefix-caching
+vllm serve Qwen/Qwen2.5-1.5B-Instruct --no-enable-prefix-caching
+```
+
+Check `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries` (names vary slightly by version) on `http://localhost:8000/metrics`.
+
+</Step>
+
+<Step n={2} title="Cap the batch">
+
+Re-run the sweep from the previous lab with `--max-num-seqs 8` and then `--max-num-seqs 128`. Compare peak throughput and TPOT at a fixed rate.
+
+</Step>
+
+<Step n={3} title="Speculative decoding">
+
+vLLM supports n-gram (prompt lookup) speculation, which needs no draft model. Its configuration has moved between versions (`--speculative-config` takes JSON in recent releases), so check `vllm serve --help` for your version, e.g.:
+
+```bash
+vllm serve Qwen/Qwen2.5-1.5B-Instruct \
+  --speculative-config '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4}'
+```
+
+Compare TPOT at concurrency 1 and concurrency 64, using a summarization-style prompt (output repeats input text) and a creative-writing prompt.
+
+</Step>
+
+<Hint>
+For the prefix-caching client, the OpenAI Python SDK pointed at `base_url="http://localhost:8000/v1"` works. Use `stream=True` and time the first chunk to get TTFT.
+</Hint>
+
+<Solution>
+
+What you should see:
+
+- **Prefix caching:** with a 2k-token shared prefix, TTFT drops sharply (often 3–10×) after the first request, because only the short suffix is prefilled. Hit rate in metrics approaches the fraction of tokens that are shared.
+- **max-num-seqs:** 8 gives the lowest TPOT but caps throughput; 128 gives far more throughput with higher TPOT. Somewhere in between is the best goodput for a given SLO.
+- **N-gram speculation:** helps a lot on summarization/extraction at concurrency 1 (the draft keeps finding the next tokens in the prompt), barely helps on creative writing, and can hurt at concurrency 64.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 06" title="Use tinyserve's benchmark on vLLM">
+
+tinyserve ships a small load generator, `tinyserve.bench`, that works against **any** OpenAI-compatible server. Use it on vLLM now. In [module 07](/learn/build-engine-core) you'll build your own engine and point the exact same command at it, so these files become your baseline.
+
+```bash
+for c in 1 4 16 64; do
+  python -m tinyserve.bench --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-1.5B-Instruct \
+    --num-prompts 200 --concurrency $c --input-len 512 --output-len 128 \
+    --json vllm_c$c.json
+done
+# prefix caching: give every prompt the same 400-token prefix
+python -m tinyserve.bench --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-1.5B-Instruct \
+  --num-prompts 200 --concurrency 16 --input-len 512 --output-len 128 --shared-prefix-len 400
+```
+
+Each run prints TTFT and ITL percentiles plus request and output-token throughput. `--json` saves the summary, with fields like `output_throughput` and `p95_ttft_ms`.
+
+1. Run the same sweep with `vllm bench serve`. Do the two tools agree? Where they don't, read `tinyserve/bench.py` (about 200 lines) and find the definition that differs. ITL and TPOT are the usual suspects.
+2. Open `bench.py` and look at how it measures TTFT: it starts the clock before sending and stops at the first **non-empty** content chunk. Why does that detail matter for a fair comparison between engines?
+
+Keep the JSON files. Module 08 races your engine against these numbers.
+
+</Project>

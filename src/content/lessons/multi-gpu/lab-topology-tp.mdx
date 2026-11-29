@@ -1,0 +1,153 @@
+<Lab id="multi-gpu-topology" title="Inspect topology and measure the interconnect" level="intermediate" time="45 min" env="a cloud instance with 2+ NVIDIA GPUs (2× L4/A10G/4090 is cheap; 2× H100 SXM if you want NVLink)">
+
+<NoGpu title="Kaggle gives you 2 GPUs for free, or measure all-reduce on CPU">
+
+**Kaggle Notebooks (free 2× T4):** pick the **GPU T4 x2** accelerator. `!nvidia-smi topo -m` works and shows a PCIe path, with no NVLink. That's a perfect "slow interconnect" specimen. Building nccl-tests may fail if NCCL headers are missing. If it does, measure all-reduce with PyTorch, which bundles NCCL:
+
+```python
+# allreduce_bench.py  —  run with:  torchrun --nproc_per_node=2 allreduce_bench.py
+import os, time, torch, torch.distributed as dist
+backend = "nccl" if torch.cuda.is_available() else "gloo"   # gloo = CPU fallback
+dist.init_process_group(backend)
+rank = dist.get_rank()
+dev = f"cuda:{rank}" if backend == "nccl" else "cpu"
+for size in [1 << 10, 1 << 16, 1 << 20, 1 << 24, 1 << 27]:   # bytes
+    x = torch.ones(size // 4, device=dev)                     # float32
+    for _ in range(5): dist.all_reduce(x)
+    if backend == "nccl": torch.cuda.synchronize()
+    t = time.perf_counter(); n = 20
+    for _ in range(n): dist.all_reduce(x)
+    if backend == "nccl": torch.cuda.synchronize()
+    dt = (time.perf_counter() - t) / n
+    if rank == 0: print(f"{size:>11,} B  {dt*1e6:9.1f} us  {size/dt/1e9:6.2f} GB/s")
+dist.destroy_process_group()
+```
+
+In a notebook, write it with `%%writefile allreduce_bench.py` and run `!torchrun --nproc_per_node=2 allreduce_bench.py`.
+
+**No GPU at all:** run the same script on your laptop. It falls back to the `gloo` backend on CPU, and you can try `--nproc_per_node=4`. The numbers are nothing like NVLink, but the **shape** is the lesson: small messages are latency-bound (time barely changes with size), large ones are bandwidth-bound. Compare with the published NVLink and PCIe figures in the table above.
+
+</NoGpu>
+
+<Step n={1} title="Look at the topology">
+
+```bash
+nvidia-smi topo -m
+nvidia-smi nvlink --status   # only meaningful on NVLink systems
+```
+
+Write down what connects GPU0 and GPU1.
+
+</Step>
+
+<Step n={2} title="Build and run nccl-tests">
+
+```bash
+git clone https://github.com/NVIDIA/nccl-tests.git
+cd nccl-tests
+make -j CUDA_HOME=/usr/local/cuda
+# all-reduce from 8 bytes to 1 GB, on 2 GPUs
+./build/all_reduce_perf -b 8 -e 1G -f 2 -g 2
+```
+
+If `make` can't find NCCL, use an NGC PyTorch container (`nvcr.io/nvidia/pytorch:<tag>-py3`), which ships NCCL and CUDA.
+
+</Step>
+
+<Step n={3} title="Read the output">
+
+Look at the `busbw` column for large messages (bandwidth) and the `time` column for small messages (latency). Which matters more for decode with batch 16 and hidden 8192 (~256 KB messages)?
+
+</Step>
+
+<Hint>
+`algbw` is data size / time. `busbw` adjusts for how many bytes each GPU actually moves in the algorithm, so it's the number to compare with the link's hardware bandwidth.
+</Hint>
+
+<Solution>
+
+Typical results: on NVLink-connected H100s, large-message `busbw` lands in the hundreds of GB/s; on PCIe-connected consumer cards, ~10–25 GB/s (and sometimes much lower if P2P is disabled and traffic bounces through CPU memory). Small messages (KB range) take on the order of 10–30 microseconds regardless: that fixed latency, times ~2 all-reduces × layers, is why TP decode over PCIe hurts. Run with `NCCL_DEBUG=INFO` to confirm the transport (`P2P/IPC`, `NVLS`, or `SHM`).
+
+</Solution>
+
+</Lab>
+
+<Lab id="multi-gpu-vllm-tp" title="Serve a model with tensor parallelism and compare" level="intermediate" time="60 min" env="2 GPUs with ≥24 GB each">
+
+<NoGpu title="TP=2 on Kaggle's free 2× T4, or build tensor parallelism yourself in numpy">
+
+**Kaggle (2× T4, 16 GB each, PCIe):** steps 1–3 work with a smaller model and FP16: `Qwen/Qwen2.5-1.5B-Instruct` (or `-3B-`) with `--dtype half --max-model-len 4096`, started in the background with `nohup ... &`. Add `--tensor-parallel-size 2` for step 2. For step 4, use a ~7B AWQ model (e.g. `Qwen/Qwen2.5-7B-Instruct-AWQ`), which needs both cards' memory. Expect TP=2 over PCIe to disappoint. Explaining *why* is the point of this module.
+
+**No GPU:** tensor parallelism is just matrix algebra plus communication. Run this and see that the split math gives the same answer as the full matmul:
+
+<PyRunner
+  packages={["numpy"]}
+  title="Tensor parallelism by hand (2 'GPUs')"
+  code={`
+import numpy as np
+rng = np.random.default_rng(0)
+hidden, inter, tp = 8, 32, 2
+x  = rng.standard_normal((1, hidden))          # one token's activation
+W1 = rng.standard_normal((hidden, inter))      # MLP up-projection
+W2 = rng.standard_normal((inter, hidden))      # MLP down-projection
+full = (x @ W1) @ W2
+
+# Megatron-style: split W1 by COLUMNS, W2 by ROWS. Each "GPU" holds 1/tp of each.
+W1_parts = np.split(W1, tp, axis=1)
+W2_parts = np.split(W2, tp, axis=0)
+partials = [(x @ a) @ b for a, b in zip(W1_parts, W2_parts)]   # no communication needed so far
+tp_out = sum(partials)                                          # <- this sum IS the all-reduce
+
+print("max difference vs full matmul:", np.abs(full - tp_out).max())
+print("bytes each GPU sends per all-reduce:", x.size * 2, "(BF16), per layer, per token")
+# Try: tp = 4. Try: what if you split W1 by ROWS instead? What extra communication appears?
+`}
+/>
+
+One all-reduce per MLP and one per attention block, every layer, every token. That's the communication the simulator above charges for.
+
+</NoGpu>
+
+<Step n={1} title="Baseline on one GPU">
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen2.5-7B-Instruct --max-model-len 8192
+```
+
+Run `vllm bench serve` at concurrency 1 and 32 (see module 06) and note TPOT and throughput.
+
+</Step>
+
+<Step n={2} title="Same model, TP=2">
+
+```bash
+vllm serve Qwen/Qwen2.5-7B-Instruct --max-model-len 8192 --tensor-parallel-size 2
+```
+
+Repeat the benchmarks. Also note the KV cache size in the startup log.
+
+</Step>
+
+<Step n={3} title="Two replicas instead">
+
+Run two independent servers, one per GPU (`CUDA_VISIBLE_DEVICES=0 ... --port 8000` and `CUDA_VISIBLE_DEVICES=1 ... --port 8001`), split the load between them, and compare total throughput with TP=2.
+
+</Step>
+
+<Step n={4} title="A model that needs two GPUs">
+
+Try `Qwen/Qwen2.5-32B-Instruct-AWQ` (or another ~32B quantized model) with `--tensor-parallel-size 2` on 2× 24 GB GPUs. Then try `--pipeline-parallel-size 2` instead. Compare.
+
+</Step>
+
+<Hint>
+If vLLM hangs at startup with TP on consumer GPUs, run with `NCCL_DEBUG=INFO`, and try `NCCL_P2P_DISABLE=1`. Also make sure the container has enough shared memory (`--shm-size=16g` or `--ipc=host` in Docker).
+</Hint>
+
+<Solution>
+
+Expected pattern: TP=2 lowers TPOT at concurrency 1 (each GPU reads half the weights) but by less than 2×, more so on PCIe. TP=2 also gives a much larger KV cache (two GPUs' leftover memory), so it can hold more concurrent sequences. Two replicas usually win on **total throughput** for a 7B model that fits on one GPU, because there's no communication at all. For the 32B model, TP usually beats PP on latency; PP may win on slow links at high concurrency.
+
+</Solution>
+
+</Lab>

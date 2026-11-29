@@ -1,0 +1,39 @@
+## The one-sentence version
+
+**AI infrastructure is everything between a model file and a reliable, affordable API that other people can depend on.**
+
+A researcher hands you `model.safetensors`. Product wants `POST /v1/chat/completions` that answers in under a second, never falls over, and doesn't burn the budget. Everything in between is your job: hardware, drivers, runtimes, scheduling, scaling, monitoring, security and cost.
+
+## The stack, bottom to top
+
+Think of it as layers. Each module in this guide zooms into one or two of them.
+
+| Layer | What lives here | Typical questions | Module |
+|---|---|---|---|
+| Silicon | GPUs, HBM memory, NVLink, PCIe, network | "Why is decode slow even though the GPU shows 100%?" | 02, 09, 11, 12 |
+| System software | Linux, NVIDIA driver, CUDA, containers | "Why does PyTorch say `CUDA not available`?" | 01, 14 |
+| Inference engine | vLLM, SGLang, TensorRT-LLM, llama.cpp | "How many users can one GPU serve?" | 03–08, 10 |
+| Model artifacts | weights, quantization, tokenizers, adapters | "Will a 70B model fit on 2 GPUs?" | 04, 05, 19 |
+| Orchestration | Kubernetes, autoscaling, scheduling | "How do we scale to zero at night?" | 13, 14 |
+| Platform services | gateways, routing, caching, vector DBs | "How do teams get keys and quotas?" | 10, 16 |
+| Operations | metrics, SLOs, load tests, on-call | "Is p99 time-to-first-token OK?" | 15, 18 |
+| Economics | $/token, capacity, build vs buy | "Should we self-host at all?" | 17 |
+
+<KeyIdea>
+Almost every question in AI infra comes down to three scarce resources: **GPU memory**, **memory bandwidth**, and **money**. Learn to estimate all three on a napkin and you are ahead of most people.
+</KeyIdea>
+
+## How this guide works
+
+Each module has the same shape:
+
+1. **A short explanation.** Enough to build a mental model, not a textbook.
+2. **Simulators.** Sliders and charts that run in your browser. Use them to *predict* before you *measure*.
+3. **Labs.** Real commands on a real machine. Each lab has hints and a solution you can reveal.
+4. **Curiosity corners.** "What happens if…?" questions with no answer given. Go find out.
+5. **A quiz.** A quick self-check. Scores are saved in your browser.
+6. **Go deeper.** Curated docs, papers and talks to continue with after the module.
+
+<Callout type="tip" title="The core loop">
+**Predict → measure → explain the gap.** Before you run a benchmark, write down what you expect (the simulators help). After, compare. A gap between prediction and measurement is the best learning signal you'll get.
+</Callout>

@@ -1,0 +1,34 @@
+## Serving fine-tuned models: the handoff
+
+Training's output becomes your inference input. Agree on a contract with the training team:
+
+- **Format:** safetensors, a pinned base model revision, a tokenizer and chat template that match.
+- **Adapters vs merged weights:** adapters for many variants on one base (multi-LoRA), merged weights for a single dedicated deployment (slightly faster, no adapter overhead).
+- **Quantization:** quantize *after* merging, then re-evaluate. Quality can shift.
+- **Evaluation gate:** no model ships without passing an automatic eval (`lm-evaluation-harness`, or your own task evals) and a canary.
+- **Registry:** every deployed model traces back to a training run, a dataset version and a commit.
+
+<Project stage="module 19" title="Serve your own adapter with tinyserve">
+
+The adapter you trained in the lab is a PEFT directory (`adapter_config.json` + `adapter_model.safetensors`). tinyserve can serve it with `--lora`, which **merges** it into the base weights at load time:
+
+```text
+W_merged = W + (lora_alpha / r) · B · A        (lora.py, ~100 lines)
+```
+
+```bash
+# the adapter must have been trained on exactly this base model
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --lora ./qwen-lora --port 8001 \
+  --served-model-name qwen-ft
+# tinyserve: merged LoRA adapter ./qwen-lora into N weight matrices
+```
+
+(On the CPU path, use your SmolLM2-135M adapter and `--model HuggingFaceTB/SmolLM2-135M-Instruct`. MLX adapters use a different file format, so convert them or retrain with PEFT.)
+
+1. **Did it work?** Ask the base model and the merged model the same questions from your training set. Compare against the `vllm serve --enable-lora` output from the lab: with greedy decoding they should agree closely. They won't match exactly for a QLoRA adapter, because it was trained against 4-bit weights but is merged into bf16 ones. Why does that small mismatch exist?
+2. **What did merging cost?** Benchmark base vs merged with `python -m tinyserve.bench`. Throughput should be identical: same shapes, same FLOPs. That's the strength of merging.
+3. **What did merging lose?** One adapter per process. vLLM's `--enable-lora` keeps A and B separate and applies a *different* adapter to each request in the same batch.
+
+**Stretch (a real systems problem):** implement unmerged multi-LoRA in tinyserve. Keep each adapter's A and B on the device, pick the adapter by the request's `model` name, and in each `nn.Linear` add `scale · B_i (A_i x)` per sequence. Start with a Python loop over sequences, measure it, then read the S-LoRA paper to see how batched kernels (SGMV/BGMV) remove that loop.
+
+</Project>

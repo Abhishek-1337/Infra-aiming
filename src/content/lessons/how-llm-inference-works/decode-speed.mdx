@@ -1,0 +1,79 @@
+## Putting numbers on decode speed
+
+Each decode step must read:
+
+- all the **weights** once (shared by every sequence in the batch), plus
+- the **KV cache** of every sequence in the batch.
+
+```text
+step_time ≈ (weight_bytes + batch × context × kv_bytes_per_token) / bandwidth
+tokens/s per user ≈ 1 / step_time
+total tokens/s    ≈ batch / step_time
+```
+
+At small batch the weights dominate, so adding users is almost free: total throughput scales nearly linearly. At large batch and long context, KV reads dominate and every extra user slows everyone down.
+
+<DecodeSpeedSim />
+
+Try: Llama 8B on an L4, batch 1, then batch 32. Then increase context to 32k at batch 32. Watch per-user speed collapse once KV traffic outgrows the weights.
+
+<PyRunner
+  title="Exercise: a toy decoder with and without a KV cache"
+  packages={["numpy"]}
+  code={`import numpy as np, time
+np.random.seed(0)
+d, layers, vocab = 64, 4, 100
+W = [dict(q=np.random.randn(d, d)/8, k=np.random.randn(d, d)/8,
+          v=np.random.randn(d, d)/8, mlp=np.random.randn(d, d)/8) for _ in range(layers)]
+emb = np.random.randn(vocab, d)
+
+def attend(q, K, V):
+    s = K @ q / np.sqrt(d)
+    w = np.exp(s - s.max()); w /= w.sum()
+    return w @ V
+
+def step_no_cache(tokens):
+    # recompute K and V for every token, every step: O(n) work per layer per step
+    x = emb[tokens]
+    flops = 0
+    for L in W:
+        K, V = x @ L["k"], x @ L["v"]
+        flops += 2 * 2 * len(tokens) * d * d
+        q = x[-1] @ L["q"]
+        x = x.copy(); x[-1] = x[-1] + attend(q, K, V)
+        x[-1] = x[-1] + np.tanh(x[-1] @ L["mlp"])
+    return int(np.argmax(x[-1] @ emb.T)) % vocab, flops
+
+def step_cached(tok, cache):
+    # only the new token's K and V are computed and appended
+    h = emb[tok]
+    flops = 0
+    for i, L in enumerate(W):
+        cache[i]["K"].append(h @ L["k"]); cache[i]["V"].append(h @ L["v"])
+        flops += 2 * 2 * d * d
+        h = h + attend(h @ L["q"], np.array(cache[i]["K"]), np.array(cache[i]["V"]))
+        h = h + np.tanh(h @ L["mlp"])
+    return int(np.argmax(h @ emb.T)) % vocab, flops
+
+for n_gen in [32, 128, 512]:
+    toks, total = [1, 2, 3], 0
+    for _ in range(n_gen):
+        t, f = step_no_cache(toks); toks.append(t); total += f
+    cache = [dict(K=[], V=[]) for _ in range(layers)]
+    total_c = 0
+    for t in [1, 2, 3]:
+        nxt, f = step_cached(t, cache); total_c += f
+    for _ in range(n_gen - 1):
+        nxt, f = step_cached(nxt, cache); total_c += f
+    print(f"generate {n_gen:4} tokens: K/V FLOPs without cache {total:>12,}  with cache {total_c:>10,}  ratio {total/total_c:5.1f}x")
+
+# Questions:
+# 1. How does the ratio grow with the number of generated tokens? Why?
+# 2. The cache trades compute for memory. How many floats does it hold after 512 tokens?
+#    Scale that up to 32 layers, 8 heads x 128 dims, bf16. Does it match the formula above?
+`}
+/>
+
+## Sampling, briefly
+
+The model outputs logits. The **sampler** turns them into a token: `temperature` (flatten or sharpen), `top_p` / `top_k` (cut the tail), repetition penalties, and **structured output** (constrain tokens to valid JSON or a grammar). Sampling is cheap compared to the forward pass, but structured output can become a CPU bottleneck at high throughput, which is why engines invest in fast grammar backends.

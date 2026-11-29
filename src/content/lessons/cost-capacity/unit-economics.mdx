@@ -1,0 +1,63 @@
+## Why this module matters
+
+Every self-hosting conversation ends with the same question from someone with a budget: **"Is this cheaper than just calling an API?"** The honest answer is "it depends on utilization", and this module teaches you to turn that into a number.
+
+You need three numbers, and you already know how to get two of them:
+
+1. **What the hardware costs per hour.** From your cloud bill or a price list.
+2. **How many tokens per second it produces at an acceptable latency.** From your benchmarks in module 06.
+3. **How busy it actually is.** From your metrics in module 15. This is the one people guess, and guess wrong.
+
+<KeyIdea>
+A GPU costs the same whether it serves 10 tokens or 10 million. **Cost per token = cost per hour ÷ tokens per hour actually served.** Utilization is the whole game.
+</KeyIdea>
+
+## The core formula
+
+```text
+cost per 1M output tokens = (GPU $/hour × GPUs) ÷ (output tokens/s × utilization × 3600) × 1,000,000
+```
+
+A worked example with round numbers:
+
+| Input | Value |
+|---|---|
+| 1× H100 at $2.50/h | $2.50/h |
+| Benchmarked throughput at your latency SLO | 2,500 output tok/s |
+| Tokens per hour at 100% busy | 9,000,000 |
+| Cost per 1M tokens at 100% busy | **$0.28** |
+| Cost per 1M tokens at 30% average utilization | **$0.93** |
+| Cost per 1M tokens at 5% utilization (a dev endpoint) | **$5.56** |
+
+Same GPU, same model, 20× difference in unit cost. That's why "self-hosting is cheaper" and "self-hosting is more expensive" are both true. They describe different utilization levels.
+
+<Callout type="warn" title="Peak throughput is not your throughput">
+The `vllm bench` number at batch 256 is the best case. If your SLO says time-to-first-token under 500 ms and inter-token latency under 50 ms, the throughput you can *sell* is the throughput at the highest load that still meets the SLO. That's often 30–60% of peak. Economists call it **goodput**.
+</Callout>
+
+## Input tokens are not free either
+
+APIs charge separately for input (prompt) and output (generated) tokens, with output usually 3–5× more expensive. On your own GPU, input tokens are cheap per token (prefill is compute-bound and runs in parallel) but not free: a RAG app sending 6,000-token prompts to get 200-token answers spends a lot of GPU time in prefill and in KV cache memory.
+
+Rules of thumb:
+
+- **Chat apps:** input:output ratio around 2:1 to 5:1 (conversation history grows).
+- **RAG / summarization:** 10:1 to 50:1. Prefill dominates; prefix caching (module 06) helps a lot.
+- **Code generation / agents:** long prompts *and* long outputs; tool loops resend context many times.
+
+When you benchmark, use your real ratio. A benchmark with 128-token prompts tells you nothing about a RAG workload.
+
+## Predict, then play
+
+<Callout type="tip" title="Predict first">
+Before you touch the sliders, write down a guess: with an H100 at $2.50/h producing 2,500 tok/s, and an API charging $0.50 input / $1.50 output per 1M tokens at a 3:1 ratio, **at what average utilization does self-hosting break even?** 10%? 50%? 90%?
+</Callout>
+
+<CostCalculator />
+
+Things to try:
+
+- Drop utilization to 5%. That's a typical internal dev endpoint. How does it compare to the API?
+- Set ops overhead to $5,000/month (roughly a fraction of an engineer). How much does the break-even point move?
+- Switch to an RTX 4090 at $0.40/h with 800 tok/s. Cheap GPUs win when the model fits.
+- Make the API 10× cheaper (small hosted models are priced aggressively). Is self-hosting still worth it?

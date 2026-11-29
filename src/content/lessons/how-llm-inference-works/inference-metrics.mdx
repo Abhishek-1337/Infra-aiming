@@ -1,0 +1,160 @@
+## The metrics you'll use from now on
+
+- **TTFT** (time to first token): queueing + prefill. Users feel this as "is it thinking?".
+- **TPOT / ITL** (time per output token / inter-token latency): decode speed. Under ~50 ms (20+ tokens/s) reads as fluent.
+- **E2E latency** ≈ TTFT + output_tokens × TPOT.
+- **Throughput**: total output tokens/s across all users. This is what you pay for.
+- **Goodput**: throughput counting only requests that met your latency SLO. The honest version.
+
+<Lab id="how-llm-inference-works-tokens" title="Count tokens like an infra engineer" level="beginner" time="20 min" env="laptop, Python, no GPU">
+
+<Step n={1} title="Tokenize some text">
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install transformers
+```
+
+```python
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")   # ungated
+for text in ["Hello world", "Kubernetes autoscaling", "नमस्ते दुनिया",
+             "def f(x):\n    return x**2", "1234567890"]:
+    ids = tok(text)["input_ids"]
+    print(len(text), "chars ->", len(ids), "tokens:", tok.convert_ids_to_tokens(ids))
+```
+
+</Step>
+
+<Step n={2} title="See the chat template">
+
+```python
+msgs = [{"role": "system", "content": "You are terse."},
+        {"role": "user", "content": "What is a KV cache?"}]
+print(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+```
+
+How many tokens does the template itself add?
+
+</Step>
+
+<Step n={3} title="Compute a ratio">
+
+Take a real document you care about (a README, a log file, a support ticket). Compute chars per token. You'll use this to convert "requests per day" into "tokens per second" in module 17.
+
+</Step>
+
+<Solution>
+
+English prose is ~4 chars/token; code is often 3–3.5; Hindi and other non-Latin scripts can be 1–2 chars/token, meaning the same content costs 2–4× more tokens. The chat template adds a fixed overhead (often 10–30 tokens) per message: negligible for long prompts, significant for many tiny requests.
+
+</Solution>
+
+</Lab>
+
+<Lab id="how-llm-inference-works-prefill-decode" title="Measure prefill vs decode on a real GPU" level="intermediate" time="40 min" env="NVIDIA GPU (Colab T4 works) + transformers + torch">
+
+<NoGpu title="Same experiment on CPU / Apple Silicon, or with llama-bench">
+
+**Option 1: free T4.** Run the code unchanged in Colab or Kaggle.
+
+**Option 2: this script on your laptop.** Swap the device and use a tiny model so it finishes quickly:
+
+- `device_map="cpu"` and `torch_dtype=torch.float32` (or `device_map="mps"` with `torch.float16` on a Mac)
+- `ids = torch.randint(..., device="cpu")` and `.to("cpu")` instead of `"cuda"`
+- remove the `torch.cuda.synchronize()` calls (on a Mac use `torch.mps.synchronize()`)
+- prompt sizes `[16, 128, 512, 1024]` and `max_new_tokens=64`, or use `HuggingFaceTB/SmolLM2-135M-Instruct`
+
+**Option 3: llama.cpp does this measurement for you.** `llama-bench` reports **pp** (prompt processing = prefill) and **tg** (token generation = decode) separately:
+
+```bash
+llama-bench -m qwen2.5-0.5b-instruct-q8_0.gguf -p 128,512,2048 -n 128
+```
+
+**What to observe:** pp tokens/s should be several times higher than tg tokens/s, even on a CPU. That gap is compute-bound prefill vs memory-bound decode, the whole point of this lab. The absolute numbers will be 10–50× lower than on a GPU.
+
+</NoGpu>
+
+<Step n={1} title="Load a small model">
+
+```python
+import torch, time
+from transformers import AutoTokenizer, AutoModelForCausalLM
+name = "Qwen/Qwen2.5-0.5B-Instruct"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float16, device_map="cuda")
+```
+
+</Step>
+
+<Step n={2} title="Time TTFT as prompt length grows">
+
+```python
+def ttft(n_tokens):
+    ids = torch.randint(100, 10000, (1, n_tokens), device="cuda")
+    torch.cuda.synchronize(); t = time.perf_counter()
+    with torch.no_grad(): model(ids)
+    torch.cuda.synchronize(); return time.perf_counter() - t
+
+for n in [16, 128, 512, 2048, 8192]:
+    ttft(n)  # warm-up
+    print(n, f"{ttft(n)*1000:.1f} ms")
+```
+
+</Step>
+
+<Step n={3} title="Time decode speed, with and without cache">
+
+```python
+ids = tok("Write a long story about GPUs.", return_tensors="pt").to("cuda")
+for use_cache in [True, False]:
+    torch.cuda.synchronize(); t = time.perf_counter()
+    out = model.generate(**ids, max_new_tokens=256, min_new_tokens=256, do_sample=False, use_cache=use_cache)
+    torch.cuda.synchronize(); dt = time.perf_counter() - t
+    print("use_cache", use_cache, f"{256/dt:.1f} tok/s")
+```
+
+</Step>
+
+<Step n={4} title="Explain the numbers">
+
+- Is TTFT linear in prompt length? Where does it bend?
+- How many tokens/s does prefill process vs decode? (prompt_tokens / TTFT vs decode tok/s)
+- How much does disabling the cache hurt?
+
+</Step>
+
+<Hint>
+For a 0.5B model, even decode isn't bandwidth-limited on a big GPU: Python and kernel-launch overhead dominate (HF `generate` is not an optimized server). That's a lesson too: real engines use CUDA graphs and fused kernels to remove that overhead. Compare with vLLM in module 04.
+</Hint>
+
+<Solution>
+
+Typical shape: TTFT is nearly flat for short prompts (overhead-bound), then grows roughly linearly once the GPU is saturated, and super-linearly for very long prompts as attention's quadratic cost shows up. Prefill processes thousands of tokens per second while decode does tens to low hundreds: a 10–100× gap, which is exactly the compute-bound vs memory-bound difference. Disabling the cache makes each step re-process the full sequence, so speed drops and keeps dropping as the output gets longer.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 03 · warm-up" title="Feel the KV cache on a real model">
+
+The running project starts here. **tinyserve** is the small inference engine you'll build properly in [module 07](/learn/build-engine-core). For now, use two scripts from its reference implementation (`tinyserve/` in this guide's repo) to see the KV cache with your own eyes.
+
+```bash
+cd tinyserve
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install -e ".[dev]"
+
+# Stage 0: recompute the WHOLE sequence for every new token
+python -m tinyserve.stages.s0_naive --max-tokens 256
+# Stage 1: keep K and V for past tokens, compute only the new one
+python -m tinyserve.stages.s1_kvcache --max-tokens 256
+```
+
+**Predict first:** with no cache, the work per token grows with the sequence length. What shape will per-token time have in stage 0, and in stage 1? Roughly how much faster will 256 tokens be?
+
+Reference numbers (Apple M4 CPU, SmolLM2-135M, float32): stage 0 took **13.2 s**, with per-token time climbing from ~20 ms to ~89 ms. Stage 1 took **~3.0 s** at a flat ~11.7 ms per token.
+
+Then check the formula from this module on that model: 30 layers × 3 KV heads × head_dim 64 × 2 (K and V) × 4 bytes = **45 KiB per token** in fp32. How many tokens of KV cache fit in 1 GB? Keep the number: in module 08 you'll size tinyserve's block pool with it.
+
+</Project>

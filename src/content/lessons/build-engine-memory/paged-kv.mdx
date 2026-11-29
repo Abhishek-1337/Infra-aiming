@@ -1,0 +1,43 @@
+## The problem you built into module 07
+
+Your contiguous KV cache reserves `max_model_len` slots for every running sequence. That's simple and safe: a sequence can never run out of room mid-generation. It's also very wasteful.
+
+A chat request with a 128-token prompt and a 64-token answer needs about 200 slots, but it reserves 2,048. **Over 90% of the reserved memory never holds a single token.** That was exactly the state of LLM serving before vLLM: the PagedAttention paper measured that existing systems used only 20–40% of their KV cache memory for actual tokens.
+
+Measured on tinyserve (M4 CPU), with the **same 377 MB of KV memory** (8,192 token slots) and 16 concurrent clients:
+
+| KV design | Who runs | Output tok/s | TTFT p50 |
+|---|---|---|---|
+| Contiguous: 4 seats × 2,048 slots | 4 at a time, 12 queue | 148 | 5,153 ms |
+| Paged: 512 blocks × 16 slots | all 16 | **326** | **307 ms** |
+
+Same model, same memory, same math: **2.2× the throughput and 17× lower TTFT**, from bookkeeping alone. This module builds that bookkeeping, then the three features that come with it: **preemption**, **chunked prefill** and **prefix caching**.
+
+Before the next section, use the calculator to predict. How many concurrent 8k-context sequences fit in Llama 3.1 8B's leftover memory on an L4? What changes if each request really uses only 1k tokens and the engine could allocate exactly that?
+
+<VramCalculator defaultModel="llama-8b" defaultGpu="l4" />
+
+## Paged KV: memory as blocks
+
+Borrow the operating system's answer to the same problem, **virtual memory with pages**:
+
+- Split the slot pool into **blocks** of `block_size` tokens (16 is the usual default).
+- Each sequence has a **block table**: logical block *i* (its tokens `16i … 16i+15`) maps to some physical block id.
+- Allocate a new block only when the sequence crosses into it.
+
+```text
+seq A  tokens 0-15 → block 7   tokens 16-31 → block 2   tokens 32-37 → block 9 (6 of 16 used)
+seq B  tokens 0-15 → block 4   tokens 16-20 → block 0 (5 of 16 used)
+free:  1 3 5 6 8 10 11 …
+```
+
+Waste is now at most `block_size − 1` slots per sequence, in its last block. The model code from module 07 doesn't change at all, because it only ever sees slot indices. Only the mapping changes:
+
+```python
+# contiguous (module 07)
+slot = seq.slot_base * max_model_len + pos
+# paged (module 08)
+slot = seq.block_table[pos // block_size] * block_size + pos % block_size
+```
+
+That's the whole trick at the API level. vLLM's PagedAttention *kernel* goes further: it reads K/V block by block straight from the table instead of gathering into a padded tensor like tinyserve does. That difference shows up when you race the two at the end of this module.

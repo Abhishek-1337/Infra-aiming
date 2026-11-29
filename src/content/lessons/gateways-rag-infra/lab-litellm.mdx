@@ -1,0 +1,82 @@
+<Lab id="gateways-rag-infra-gateway" title="Put LiteLLM in front of your models: keys, quotas, fallbacks" level="intermediate" time="60 min" env="Docker. Backends: vLLM on a GPU, or Ollama on your laptop (CPU path)">
+
+<Step n={1} title="Write the gateway config">
+
+Save as `config.yaml`. The example uses Ollama on the host; swap in your vLLM endpoint if you have one.
+
+```yaml
+model_list:
+  - model_name: chat-small
+    litellm_params:
+      model: ollama_chat/qwen2.5:0.5b
+      api_base: http://host.docker.internal:11434
+  # a second deployment under the SAME name = load balancing across both
+  # - model_name: chat-small
+  #   litellm_params:
+  #     model: hosted_vllm/Qwen/Qwen2.5-1.5B-Instruct
+  #     api_base: http://my-gpu-box:8000/v1
+  - model_name: chat-backup
+    litellm_params:
+      model: ollama_chat/llama3.2:1b
+      api_base: http://host.docker.internal:11434
+
+router_settings:
+  routing_strategy: least-busy
+  num_retries: 2
+
+litellm_settings:
+  fallbacks: [{ "chat-small": ["chat-backup"] }]
+
+general_settings:
+  master_key: sk-local-admin-change-me
+```
+
+</Step>
+
+<Step n={2} title="Run it and call it like OpenAI">
+
+```bash
+ollama pull qwen2.5:0.5b && ollama pull llama3.2:1b
+docker run --rm -p 4000:4000 -v $(pwd)/config.yaml:/app/config.yaml \
+  ghcr.io/berriai/litellm:main-latest --config /app/config.yaml
+
+curl http://localhost:4000/v1/chat/completions \
+  -H "Authorization: Bearer sk-local-admin-change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"chat-small","messages":[{"role":"user","content":"ping"}]}'
+```
+
+</Step>
+
+<Step n={3} title="Test the fallback">
+
+Make `chat-small` fail (point its `api_base` at a wrong port, or stop the backend) and call it again. Which model answered? Check the response headers and the gateway logs.
+
+</Step>
+
+<Step n={4} title="Virtual keys with limits (needs Postgres)">
+
+Add a Postgres container, set `database_url` in `general_settings` (or the `DATABASE_URL` env var), restart, then:
+
+```bash
+curl -X POST http://localhost:4000/key/generate \
+  -H "Authorization: Bearer sk-local-admin-change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"models": ["chat-small"], "rpm_limit": 5, "tpm_limit": 2000, "max_budget": 1.0}'
+```
+
+Use the returned key and send requests in a loop until you hit a 429.
+
+</Step>
+
+<Hint>
+On Linux, `host.docker.internal` may not resolve; add `--add-host=host.docker.internal:host-gateway` to `docker run`, or run everything with `docker compose` on one network. Ollama must listen on all interfaces for containers to reach it (`OLLAMA_HOST=0.0.0.0`).
+</Hint>
+
+<Solution>
+
+With the backend broken, the gateway retries, then falls back to `chat-backup`; the response's `model` field and LiteLLM's logs show which deployment served it. With the virtual key, the 6th request within a minute (or the request that pushes past 2,000 tokens/min) returns HTTP 429 with a rate-limit message. The spend and usage per key appear via the `/key/info` and spend endpoints (and the admin UI if enabled). That's the whole pitch of a gateway: apps keep one URL and one SDK, and you control everything behind it.
+
+</Solution>
+
+</Lab>

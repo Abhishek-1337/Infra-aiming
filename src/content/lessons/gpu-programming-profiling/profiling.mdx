@@ -1,0 +1,117 @@
+## Launch overhead: why small-batch decode is slow
+
+Count what one decode step of a 30-layer model actually launches:
+
+```text
+per layer:  2 RMSNorms (~6 ops each) + 4 attention projections + RoPE (~8 ops)
+            + KV write + gather + SDPA + 3 MLP projections + silu + mul + 2 residual adds
+            ≈ 40–50 ops per layer  →  ~1,300–1,500 ops per step, plus the lm_head and sampling
+```
+
+Each op costs the **CPU** roughly 5–20 µs in Python, PyTorch dispatch and the CUDA driver, whether the kernel does a lot of work or almost none. At batch 1 most kernels finish in a few microseconds, so the GPU spends its time **waiting for the next launch**. The profiler counts this for you: tinyserve's eager decode step issues **211 matmuls** and about **7,600 aten calls** (counting nested calls; M4 CPU, `--mode torch`).
+
+<Callout type="tip" title="Predict first">
+
+Before the next simulator, estimate with these numbers. 1,400 launches × 8 µs ≈ **11 ms** of CPU time per step. The memory floor for SmolLM2-135M in fp16 on a T4 is 269 MB ÷ 320 GB/s ≈ **0.84 ms**. Which one wins at batch 1? At batch 64? The simulator below only models the memory and compute rooflines, not launch overhead. So when your measured number is far *above* it at small batch, launch overhead is the usual suspect.
+
+</Callout>
+
+<DecodeSpeedSim />
+
+## Profiling: stop guessing
+
+Three tools at three zoom levels:
+
+| Tool | Answers | Command |
+|---|---|---|
+| **torch.profiler** | Which ops take time? How many per step? Works on CPU, MPS, CUDA | `torch.profiler.profile(...)`, then `prof.key_averages().table()`, plus `export_chrome_trace` → open in [Perfetto](https://ui.perfetto.dev) |
+| **Nsight Systems** (`nsys`) | The whole timeline: CPU threads, CUDA API calls, kernels, memcpys, NVTX ranges. **Where are the gaps?** | `nsys profile -t cuda,nvtx,osrt -o out python app.py` |
+| **Nsight Compute** (`ncu`) | One kernel in depth: achieved bandwidth, occupancy, stall reasons, roofline | `ncu --set full -k regex:rmsnorm -c 5 -o rep python app.py` |
+
+**NVTX ranges** label regions of your code on the Nsight timeline. tinyserve wraps each engine step in four named ranges, `schedule`, `prepare`, `forward` and `sample`, via `tinyserve.profiling.prof_range`. They cost nothing until a profiling mode is on.
+
+How to read a timeline:
+
+| You see | It means | Try |
+|---|---|---|
+| Kernels back-to-back, GPU row full | GPU-bound | Better kernels, quantization, bigger batch for efficiency |
+| Short kernels with **gaps** between them | CPU/launch-bound | Fusion, CUDA graphs, `torch.compile`, less Python per step |
+| Long `cudaMemcpy` / `cudaStreamSynchronize` | Host-device syncs | Avoid `.item()`, `.cpu()` and `.tolist()` in the hot loop; use pinned memory with `non_blocking=True` |
+| CPU busy in `prepare` before the first kernel | Python bookkeeping | Precompute metadata, vectorize, move to C++ (vLLM does) |
+
+<Lab id="gpu-programming-profiling-profile" title="Profile tinyserve: find where the time goes" level="intermediate" time="60 min" env="laptop CPU or Apple Silicon for steps 1–3; NVIDIA GPU (Colab T4) for step 4">
+
+<Step n={1} title="Wall-clock breakdown of one decode step">
+
+```bash
+cd tinyserve
+python -m tinyserve.profiling --device cpu --batch 1 --bandwidth-gbs 120
+python -m tinyserve.profiling --device cpu --batch 8
+python -m tinyserve.profiling --device mps --batch 1 --bandwidth-gbs 120   # Apple Silicon
+```
+
+Pass your machine's memory bandwidth (M-series: ~100–120 GB/s for base chips, 270–550 for Pro/Max; T4: 320) to get the roofline floor printed.
+
+</Step>
+
+<Step n={2} title="Op table and trace">
+
+```bash
+python -m tinyserve.profiling --device cpu --batch 1 --mode torch --decode-steps 16 --trace decode.json
+python -m tinyserve.profiling --device cpu --batch 1 --mode torch --decode-steps 16 --fuse-projections
+```
+
+Open `decode.json` at [ui.perfetto.dev](https://ui.perfetto.dev). Find one `forward` range and zoom in: count the layers and look at how long each op takes.
+
+</Step>
+
+<Step n={3} title="Explain the gap to the roofline">
+
+You have three numbers: measured step time, the roofline floor, and ops per step. Write two sentences explaining where the difference goes.
+
+</Step>
+
+<Step n={4} title="Nsight Systems on a GPU">
+
+```bash
+# Colab: Nsight Systems may need installing; check `nsys --version` first.
+nsys profile -t cuda,nvtx,osrt -o tinyserve_decode \
+  python -m tinyserve.profiling --device cuda --batch 1 --mode nvtx --decode-steps 32
+nsys stats tinyserve_decode.nsys-rep | head -60     # text summary if you have no GUI
+```
+
+Open the `.nsys-rep` in the Nsight Systems GUI on your laptop (it's free). Find the gaps between kernels inside one `forward` range.
+
+</Step>
+
+<NoGpu title="Steps 1–3 run on any laptop. For step 4, read the timeline instead">
+
+Steps 1–3 are CPU/MPS-friendly. That's where our numbers below come from. `py-spy record -o profile.svg -- python -m tinyserve.profiling --device cpu` adds a flame graph of the Python side. For step 4, the CPU trace in Perfetto shows the same kind of picture: the gaps between ops on the CPU timeline are the Python and dispatch overhead you'd see as idle GPU on a real timeline.
+
+</NoGpu>
+
+<Hint>
+
+On the GPU (MPS/CUDA), check how big `prepare` is. Building `AttnMeta` creates several small tensors on the CPU and copies them to the device every step. On MPS that showed up as a visible share of the step for us.
+
+</Hint>
+
+<Solution>
+
+Our numbers (Apple M4, SmolLM2-135M, decode at batch 1, 128-token prompts, other jobs running on the machine, so expect ±15%):
+
+| | CPU fp32 | MPS fp16 |
+|---|---|---|
+| Step time (median) | 12.3–14.0 ms | 12–22 ms (35–50 ms while other heavy jobs ran) |
+| Of which `forward` | 99% | ~80% |
+| `prepare` (Python + host-to-device metadata) | 0.06 ms | ~3 ms (14%) |
+| Weights read / roofline floor at 120 GB/s | 538 MB / 4.5 ms | 269 MB / 2.2 ms |
+| Matmuls per step | 211 (121 with `--fuse-projections`) | same |
+| `--fuse-projections` effect | ~2% faster | within noise |
+| Batch 8, total throughput | ~130 tok/s | ~270–290 tok/s |
+
+The explanation: the step is ~2.7× the floor on CPU and 5–8× on MPS, and almost none of the gap is scheduling or sampling. It's inside `forward`, spread over ~1,400 small ops per step. On the CPU, small GEMMs don't reach peak bandwidth and every op pays dispatch overhead. On MPS, every op is also a GPU command, and the per-step metadata copies add more. Batch 8 barely costs more per step than batch 1 on MPS, which is the signature of an **overhead-bound** step. On an NVIDIA GPU, Nsight would show this as kernels a few microseconds long with larger gaps between them.
+
+</Solution>
+
+</Lab>

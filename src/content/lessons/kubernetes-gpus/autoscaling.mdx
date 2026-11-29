@@ -1,0 +1,87 @@
+## Autoscaling LLM servers
+
+The default Horizontal Pod Autoscaler scales on CPU. That's useless here: a vLLM pod's CPU is low whether it's idle or drowning. Scale on **what users feel**:
+
+- `vllm:num_requests_waiting`: requests queued in the engine. The best leading signal.
+- `vllm:num_requests_running` vs your `--max-num-seqs`: how full the batch is.
+- KV cache usage (`vllm:gpu_cache_usage_perc`, renamed `vllm:kv_cache_usage_perc` in newer versions).
+- Latency SLOs from your gateway, e.g. p90 TTFT.
+
+**KEDA** makes this easy: it reads a Prometheus query and drives the HPA for you, and it can scale to zero.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-qwen
+spec:
+  scaleTargetRef:
+    name: vllm-qwen
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  cooldownPeriod: 300
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-server.monitoring.svc
+        query: sum(vllm:num_requests_waiting{model_name="Qwen/Qwen2.5-1.5B-Instruct"})
+        threshold: "5"
+```
+
+<Callout type="warn" title="Scale-to-zero vs cold start">
+Scaling to zero saves money overnight, but the first request then waits for a node to appear (1–5 min on most clouds), the pod to start, and the model to load. For internal tools that's fine. For user-facing chat, keep `minReplicaCount: 1` or use a fallback (another model or an API) while capacity warms up.
+</Callout>
+
+Predict first: your service gets 4 req/s, each request takes ~6 s end to end, and each replica can run 16 sequences at once. How many replicas do you need to stay at 70% utilization? Then double the traffic: does the latency double too?
+
+<CapacitySim />
+
+The important lesson from the curve: latency is nearly flat until utilization gets high, then it shoots up. Autoscaler targets around 60–75% leave headroom for spikes **and** for the minutes it takes a new GPU replica to become ready.
+
+<PyRunner
+  title="Simulate an autoscaler with slow GPU cold starts"
+  code={`
+import math
+
+# Traffic (req/s) for each minute: quiet, then a morning spike
+traffic = [2]*10 + [4, 8, 14, 20, 24, 24, 22, 20, 18, 16] + [12]*10
+
+PER_REPLICA = 16 / 6.0   # replica capacity in req/s: 16 concurrent seqs / 6 s per request
+TARGET = 0.7             # autoscaler target utilization
+COLD_START_MIN = 4       # minutes from "scale up" to "ready" (node + pull + model load)
+
+ready = 1
+pending = []             # minutes at which pending replicas become ready
+queue = 0.0
+print("min  rps  ready  pending  queue  status")
+for t, rps in enumerate(traffic):
+    # replicas that finished starting
+    ready += sum(1 for p in pending if p == t)
+    pending = [p for p in pending if p > t]
+    # autoscaler decision
+    want = max(1, math.ceil(rps / (PER_REPLICA * TARGET)))
+    if want > ready + len(pending):
+        for _ in range(want - ready - len(pending)):
+            pending.append(t + COLD_START_MIN)
+    # serve one minute of traffic
+    capacity = ready * PER_REPLICA * 60
+    queue = max(0.0, queue + rps * 60 - capacity)
+    status = "OK" if queue == 0 else "BACKLOG (users waiting)"
+    print(f"{t:3d} {rps:4d} {ready:6d} {len(pending):8d} {int(queue):6d}  {status}")
+# Try: COLD_START_MIN = 1 (weights on local NVMe, warm node pool). Try TARGET = 0.5.
+`}
+/>
+
+## The ecosystem map
+
+You don't need all of these. Know what problem each one solves:
+
+| Project | What it does |
+|---|---|
+| **KServe** | Model-serving CRD (`InferenceService`) with a Hugging Face/vLLM runtime, autoscaling, canary rollouts, scale-to-zero (via Knative) |
+| **KubeRay / Ray Serve** | Run Ray clusters on k8s; Ray Serve for multi-model pipelines, vLLM multi-node |
+| **llm-d** | Kubernetes-native distributed inference on vLLM: prefix-aware routing, disaggregated prefill/decode |
+| **Gateway API Inference Extension** | Teaches Kubernetes gateways to route by model and by server load/KV cache, not just round-robin |
+| **Kueue** | Job queueing and quotas for batch/training workloads sharing a GPU pool |
+| **NVIDIA Dynamo / NIM** | NVIDIA's distributed serving framework and prepackaged model containers |
+| **Karpenter / cluster autoscaler** | Add and remove GPU nodes as pods need them |

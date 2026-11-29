@@ -1,0 +1,83 @@
+## Backpressure: saying no on purpose
+
+Look at what an unbounded queue does under overload. Use the simulator. Predict first: with 2 replicas at 85% utilization, what's the chance a request queues at all? Then push the arrival rate until latency doubles.
+
+<CapacitySim />
+
+Past the knee, every extra request makes **every** request slower, and the queue never drains while load stays high. Users time out, retry, and add even more load: a **retry storm** (module 18). The fix is old and boring and it works:
+
+1. **Bound the queue** (`max_num_waiting`). When it's full, reject immediately.
+2. **Reject with `429 Too Many Requests` and a `Retry-After` header.** A fast, honest "no" lets clients back off, lets a router try another replica, and lets an autoscaler see the pressure.
+3. **Time out requests that waited too long in the queue.** If a user's HTTP client gave up after 30 s, computing their answer at 31 s is pure waste.
+4. **Clients retry with exponential backoff and jitter,** and honour `Retry-After`.
+
+tinyserve's version lives in the scheduler, so it can see the real queue:
+
+```python
+class AdmissionRejected(Exception): ...
+
+def check_admission(self, extra_pending=0):
+    if not self.max_num_waiting:
+        return                                         # 0 = unbounded
+    n = len(self.waiting) + extra_pending              # + requests not yet handed to the engine thread
+    if n >= self.max_num_waiting:
+        self.num_rejected += 1
+        raise AdmissionRejected(n, self.max_num_waiting, retry_after=max(1.0, n / max(len(self.running), 1)))
+```
+
+and the server turns it into HTTP:
+
+```python
+except AdmissionRejected as e:
+    return JSONResponse({"error": {"message": str(e), "type": "server_overloaded"}},
+                        status_code=429, headers={"Retry-After": str(math.ceil(e.retry_after))})
+```
+
+<Lab id="scheduling-load-balancing-admission" title="Overload: unbounded queue vs admission control" level="intermediate" time="30 min" env="laptop CPU (tinyserve)">
+
+<Step n={1} title="Overload an unbounded server">
+
+```bash
+python -m tinyserve.server --port 8000 --max-num-seqs 8
+python -m tinyserve.bench --base-url http://127.0.0.1:8000/v1 \
+  --rate 10 --concurrency 300 --num-prompts 200 --input-len 64 --output-len 48
+```
+
+`--rate 10` sends a Poisson stream of 10 requests/s, whatever the server does. On an M4 CPU this engine finishes about 7 of these requests per second, so the load is ~140% of capacity. (Use `--rate`, not just a high `--concurrency`: with a fixed number of clients, a rejected client immediately sends its next request, and you end up measuring how fast the server can say no.)
+
+</Step>
+
+<Step n={2} title="Same load, bounded queue">
+
+```bash
+python -m tinyserve.server --port 8000 --max-num-seqs 8 --max-num-waiting 8
+```
+
+`bench.py` counts 429s as failed requests and prints a sample error (`server overloaded: 8 requests waiting (limit 8); retry in ~1s`). Compare TTFT p95 of the requests that *were* served, and the failure rate.
+
+</Step>
+
+<Step n={3} title="Think like the client">
+
+A 429 isn't free either: the client has to retry. Write down what a well-behaved client should do with `Retry-After`, and what a badly behaved one (retry immediately, forever) does to the server.
+
+</Step>
+
+<Solution>
+
+Measured (M4 CPU, 64 clients, 8 seats):
+
+| `--max-num-waiting` | Served | Rejected (429) | TTFT p50 | TTFT p95 | Output tok/s |
+|---|---|---|---|---|---|
+| 0 (unbounded), run 1 | 200 | 0 | 7,840 ms | 16,538 ms | 254 |
+| 0 (unbounded), run 2 | 200 | 0 | 1,637 ms | 5,389 ms | 362 |
+| 8, run 1 | 163 | 37 | 786 ms | **1,043 ms** | 357 |
+| 8, run 2 | 164 | 36 | 760 ms | **1,031 ms** | 362 |
+
+The unbounded runs vary wildly (5 s or 16 s p95) depending on how far behind the queue got. That *is* the lesson: an overloaded unbounded queue has no stable latency, and the longer the overload lasts, the worse it gets. The bounded runs are nearly identical, because the queue can never be more than 8 deep. About 18% of requests were turned away, roughly the ~40% overload minus what the short queue absorbs as bursts.
+
+With a bounded queue, the requests that get in see a TTFT that reflects the *engine*, not the backlog. The rejected ones learn immediately and can go to another replica (the router below retries 429s on a sibling) or come back later. Throughput is the same either way: the engine is equally busy. Admission control doesn't add capacity, it stops you from **promising** capacity you don't have.
+
+</Solution>
+
+</Lab>

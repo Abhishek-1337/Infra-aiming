@@ -1,0 +1,128 @@
+<Lab id="finetuning-training-infra-qlora" title="QLoRA fine-tune a small model and serve the adapter" level="intermediate" time="90 min" env="Colab T4 (free) or any GPU with 16 GB+; a GPU with vLLM for step 4">
+
+<NoGpu title="Three ways to do this lab without your own GPU">
+
+**1. Free notebook GPU (closest to the lab).** The lab is designed for a free **Colab or Kaggle T4**. Run Steps 1–3 as notebook cells (`!pip install ...`, then `!python train.py`; for Step 3 run `!nvidia-smi` in a cell during training, or use the notebook's resource panel). Step 4 also works there: start vLLM in the background with `--dtype half` and query it with `curl localhost:8000` from another cell.
+
+**2. Apple Silicon Mac: MLX.** `bitsandbytes` 4-bit needs CUDA, but [mlx-lm](https://github.com/ml-explore/mlx-lm) can LoRA-tune small models on M-series chips:
+
+```bash
+uv pip install mlx-lm
+# data/ needs train.jsonl and valid.jsonl (chat or {"text": ...} records; see the mlx-lm LoRA docs)
+mlx_lm.lora --model Qwen/Qwen2.5-0.5B-Instruct --train --data ./data --iters 200
+mlx_lm.generate --model Qwen/Qwen2.5-0.5B-Instruct --adapter-path ./adapters --prompt "What is a KV cache?"
+```
+
+Watch memory in Activity Monitor instead of `nvidia-smi`. Flags change between releases, so check `mlx_lm.lora --help`.
+
+**3. Plain CPU: tiny model, plain LoRA.** In `train.py`, drop `quantization_config` (QLoRA needs CUDA), switch `base` to `HuggingFaceTB/SmolLM2-135M-Instruct`, use `split="train[:300]"`, and in `SFTConfig` set `fp16=False`, `max_steps=60`, `per_device_train_batch_size=2`. It takes minutes, not seconds per step, but everything that matters for infra is real: adapter size, checkpoints, optimizer state, resuming.
+
+**Serving the adapter without vLLM:** convert it with llama.cpp's `convert_lora_to_gguf.py`, then run `llama-server -m base.gguf --lora adapter.gguf`, or add `ADAPTER ./adapter.gguf` to an Ollama Modelfile. Script names and arguments move between versions, so check the llama.cpp and Ollama READMEs.
+
+</NoGpu>
+
+
+<Step n={1} title="Set up the environment">
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install torch transformers datasets peft trl bitsandbytes accelerate
+```
+
+</Step>
+
+<Step n={2} title="Train a LoRA adapter">
+
+Save as `train.py`. It uses TRL's `SFTTrainer` with a small chat dataset and a 0.5B model so it finishes quickly:
+
+```python
+import torch
+from datasets import load_dataset
+from peft import LoraConfig
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+from trl import SFTConfig, SFTTrainer
+
+base = "Qwen/Qwen2.5-0.5B-Instruct"
+model = AutoModelForCausalLM.from_pretrained(
+    base,
+    quantization_config=BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.float16,
+    ),
+)
+
+dataset = load_dataset("trl-lib/Capybara", split="train[:2000]")
+
+trainer = SFTTrainer(
+    model=model,
+    train_dataset=dataset,
+    peft_config=LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05,
+                           target_modules="all-linear", task_type="CAUSAL_LM"),
+    args=SFTConfig(
+        output_dir="qwen-lora",
+        per_device_train_batch_size=4,
+        gradient_accumulation_steps=4,
+        gradient_checkpointing=True,
+        num_train_epochs=1,
+        learning_rate=2e-4,
+        logging_steps=10,
+        save_steps=50,
+        fp16=True,          # T4 has no bf16; use bf16=True on A100/H100/4090
+        report_to="none",
+    ),
+)
+trainer.train()
+trainer.save_model("qwen-lora")
+```
+
+```bash
+python train.py
+```
+
+</Step>
+
+<Step n={3} title="Watch the machine while it trains">
+
+In a second terminal: `nvidia-smi --query-gpu=utilization.gpu,memory.used,power.draw --format=csv -l 2`. Record peak memory and average GPU utilization. Compare peak memory with the calculator's prediction.
+
+</Step>
+
+<Step n={4} title="Serve the adapter with vLLM">
+
+Copy `qwen-lora/` to your GPU server (if different) and start vLLM with LoRA support:
+
+```bash
+vllm serve Qwen/Qwen2.5-0.5B-Instruct \
+  --enable-lora \
+  --lora-modules capybara=./qwen-lora \
+  --max-lora-rank 16
+```
+
+Now `GET /v1/models` lists both the base model and `capybara`. Send the same prompt to each and compare.
+
+</Step>
+
+<Hint>
+If you hit OOM on a T4, lower `per_device_train_batch_size` to 2 and raise `gradient_accumulation_steps` to 8. The effective batch (4 × 4 = 16) stays the same; only peak memory changes. If `trl` complains about an argument, check its version: the SFTConfig fields move between releases (`max_seq_length` was renamed `max_length`, for example).
+</Hint>
+
+<Solution>
+
+Expected ballpark on a T4: a few hundred MB for the 4-bit base, a few GB peak with activations, and 10–25 minutes for 2,000 examples. The adapter directory contains `adapter_config.json` and `adapter_model.safetensors` (a few tens of MB for r = 16 with all-linear targets).
+
+Calling the adapter through the OpenAI-compatible API:
+
+```bash
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "capybara",
+  "messages": [{"role": "user", "content": "Explain what a KV cache is in two sentences."}],
+  "max_tokens": 120
+}'
+```
+
+Infra takeaway: one base model in GPU memory can serve many adapters, one per customer or task, and vLLM batches requests for different adapters together. That's far cheaper than one deployment per fine-tune. You can also merge the adapter into the base weights (`model.merge_and_unload()` in PEFT) if you only ever need one.
+
+</Solution>
+
+</Lab>

@@ -1,0 +1,72 @@
+## The block manager
+
+```python
+class BlockManager:
+    def __init__(self, num_blocks, block_size, enable_prefix_caching=False):
+        self.ref_count = [0] * num_blocks
+        self.free = OrderedDict((b, None) for b in range(num_blocks))   # LRU order
+        self.cached = {}      # block hash -> block id    (prefix caching)
+        self.hash_of = {}     # block id   -> block hash
+
+    def blocks_needed(self, seq, n_new):
+        total = seq.num_computed_tokens + n_new
+        return max(0, ceil(total / self.block_size) - len(seq.block_table))
+
+    def allocate(self, seq, n_new) -> bool:
+        n = self.blocks_needed(seq, n_new)
+        if n > len(self.free):
+            return False                      # caller decides: wait, or preempt someone
+        for _ in range(n):
+            seq.block_table.append(self._take_free_block())
+        return True
+
+    def free_seq(self, seq):
+        for b in reversed(seq.block_table):   # tail first: evicted before the shareable head
+            self.ref_count[b] -= 1
+            if self.ref_count[b] == 0:
+                self.free[b] = None           # back on the free list (still cached, see below)
+        seq.block_table = []
+```
+
+Why **ref counts**? Because with prefix caching, two sequences can point at the same physical block. A block is only free when nobody uses it.
+
+How to size the pool: `--num-kv-blocks auto` turns a memory budget into blocks, using the formula you already know.
+
+```python
+bytes_per_token = 2 * layers * kv_heads * head_dim * dtype_bytes   # 46,080 for SmolLM2-135M fp32
+num_blocks = kv_cache_memory_bytes // (bytes_per_token * block_size)
+```
+
+vLLM does the same thing at startup. It runs a dummy forward pass to measure peak activation memory, subtracts that and the weights from `gpu_memory_utilization × total`, and turns the rest into blocks. The `# GPU blocks` line in vLLM's startup log is this number.
+
+<PyRunner
+  title="Contiguous vs paged: how many sequences fit?"
+  packages={["numpy"]}
+  code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+SLOTS = 8192            # KV memory, in token slots
+MAX_LEN = 2048          # contiguous mode reserves this per sequence
+BLOCK = 16
+
+# Real traffic: most requests are short, a few are long.
+lengths = np.clip(rng.lognormal(mean=5.3, sigma=0.8, size=10_000).astype(int), 16, MAX_LEN)
+print(f"request length: median {np.median(lengths):.0f}, p95 {np.percentile(lengths, 95):.0f}, max {lengths.max()}")
+
+contig_seats = SLOTS // MAX_LEN
+blocks = SLOTS // BLOCK
+need = np.ceil(lengths / BLOCK).astype(int)
+paged_seats = int(np.searchsorted(np.cumsum(need), blocks))   # greedily fill with arriving requests
+
+used_c = lengths[:contig_seats].sum() / (contig_seats * MAX_LEN)
+used_p = lengths[:paged_seats].sum() / (need[:paged_seats].sum() * BLOCK)
+print(f"contiguous: {contig_seats} concurrent sequences, {used_c:.0%} of reserved slots hold tokens")
+print(f"paged:      {paged_seats} concurrent sequences, {used_p:.0%} of allocated slots hold tokens")
+
+for bs in (1, 8, 16, 32, 128, 512):
+    waste = (np.ceil(lengths / bs) * bs - lengths).mean()
+    print(f"block_size={bs:4d}: avg wasted slots per sequence = {waste:6.1f}")
+print("\\nWhy not block_size=1? Think about the block table size and kernel efficiency.")
+`}
+/>

@@ -1,0 +1,68 @@
+## Race it against vLLM
+
+You now have a small engine with the same architecture as vLLM's. Run both on **the same hardware, model and bench command**, and explain the gap. Your bench works against both because both speak the OpenAI API.
+
+<Lab id="build-engine-memory-race" title="tinyserve vs vLLM, same GPU, same bench" level="advanced" time="60 min" env="Colab/Kaggle T4 (free) or any NVIDIA GPU. CPU-only: vLLM's CPU backend or llama-server">
+
+<Step n={1} title="Pick a model both can run">
+
+`Qwen/Qwen2.5-0.5B-Instruct` in float16 is a good fit for a T4. It's Llama-architecture with q/k/v bias, and tinyserve supports it.
+
+</Step>
+
+<Step n={2} title="Run tinyserve, then vLLM (one at a time on a 16 GB card)">
+
+```bash
+# tinyserve
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --device cuda --dtype float16 \
+  --kv-cache-memory-gb 4 --max-num-seqs 64 --enable-prefix-caching --port 8000 &
+python -m tinyserve.bench --model Qwen/Qwen2.5-0.5B-Instruct --concurrency 1  --num-prompts 32
+python -m tinyserve.bench --model Qwen/Qwen2.5-0.5B-Instruct --concurrency 32 --num-prompts 256
+# stop it, then vLLM
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --dtype half --max-num-seqs 64 --port 8000 &
+# same two bench commands
+```
+
+</Step>
+
+<Step n={3} title="Explain the gap, layer by layer">
+
+Use the module 02 roofline. The weights of a 0.5B fp16 model are about 1 GB. At the T4's ~320 GB/s, the floor is about 3 ms per decode step. How far above that floor is each engine at concurrency 1? At concurrency 32?
+
+</Step>
+
+<Hint>
+
+On a CPU-only machine, run vLLM's CPU backend (check its installation docs for your platform). Or compare against `llama-server` with a GGUF of the same model (`-np 16` for 16 parallel slots). The comparison is less apples-to-apples, but the analysis is the same.
+
+</Hint>
+
+<Solution>
+
+Expect vLLM to win by a large factor, typically several times at concurrency 1 and more under load. Don't take that from this page; measure it. The usual suspects, in roughly descending order:
+
+1. **Python and kernel-launch overhead per step.** tinyserve launches hundreds of small kernels per layer, and Python sits between each. At batch 1, a T4 spends more time *waiting for the next launch* than computing. vLLM captures decode in **CUDA graphs**: the whole step is replayed with one launch. On the M4, tinyserve's batch-1 decode is about 12 ms per token on **both** CPU and GPU (MPS), even though the weights alone should take about 3 ms. That's the overhead signature.
+2. **Attention.** tinyserve gathers every sequence's whole context into a padded tensor every layer, every step. vLLM's kernels read the paged blocks in place (FlashAttention / FlashInfer).
+3. **Fused kernels.** RMSNorm, RoPE, SiLU×mul, residual adds: each is a separate pass over memory in tinyserve, and fused into one in vLLM.
+4. **Scheduling and batch preparation in Python.** Building `AttnMeta` with Python lists every step. vLLM prepares inputs with vectorized code and overlaps CPU work with GPU work.
+5. **Sampling.** A per-sequence Python loop vs one batched kernel.
+
+Module 09 attacks 1 and 3 with a profiler, CUDA graphs and a Triton kernel. Write down your gap now so you can see how much of it you close.
+
+</Solution>
+
+</Lab>
+
+<Project stage="08" title="Checkpoint: a real engine">
+
+Tag `stage-08-paged`. Your engine now has, in a few hundred lines of Python, every core concept in vLLM's scheduler:
+
+- continuous batching
+- a paged KV cache with a block manager
+- preemption by recompute
+- chunked prefill
+- prefix caching
+
+In `RESULTS.md`, add the four memory experiments and the race against vLLM, with a ranked list of where you think the gap comes from. Module 09 will check your guesses with a profiler.
+
+</Project>

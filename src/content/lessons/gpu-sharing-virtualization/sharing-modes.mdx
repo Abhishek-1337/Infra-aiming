@@ -1,0 +1,96 @@
+## The sharing modes
+
+| Mode | How it shares | Memory isolation | Fault isolation | Performance isolation | Hardware | Kubernetes |
+|---|---|---|---|---|---|---|
+| **Time-slicing** (default) | Contexts take turns on the whole GPU | None: anyone can allocate everything | Process-level. A GPU-level fault or reset hits everyone | None. Turns are interleaved, latency jitter | Any NVIDIA GPU | Device plugin `sharing.timeSlicing` with `replicas: N` |
+| **MPS** (Multi-Process Service) | One server process runs many clients' kernels **concurrently** | Separate address spaces (Volta+), optional per-client memory limit | Weak. A fatal fault can take down the MPS server and all its clients | Partial. Cap SMs with `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`. Bandwidth and L2 are still shared | Volta+ for the full feature set | Device plugin `sharing.mps` (newer plugin versions) |
+| **MIG** (Multi-Instance GPU) | Hardware partitions with their own SMs, L2 slices, memory controllers and memory | **Hardware** | **Hardware**: faults stay inside the instance | **Strong**: dedicated compute *and* bandwidth | A100, A30, H100, H200, B200 (datacenter only) | `nvidia.com/mig-1g.10gb`-style resources, strategy `single` or `mixed` |
+| **vGPU** | Hypervisor-level virtual GPUs, time-sliced or MIG-backed | Per-VM framebuffer | VM-level | Depends on backing (time-sliced or MIG) | Datacenter GPUs + license | KubeVirt, or the VM platform |
+| **Passthrough** | Whole GPU per VM | Full | Full | Full | Any GPU + IOMMU | KubeVirt, or the cloud itself |
+
+The Kubernetes configuration for time-slicing and MIG (the ConfigMap with `replicas`, and the `single` vs `mixed` MIG strategy) is in [module 13](/learn/kubernetes-gpus). This module is about what actually happens on the GPU when you turn those knobs.
+
+### Time-slicing, precisely
+
+When two processes have work queued, the GPU switches contexts. Each one gets the **whole GPU** for a time slice, then is preempted. Throughput is roughly shared, but **every individual kernel can be delayed by the other tenant's slice**. For decode, where each step is a few milliseconds, those waits show up directly as inter-token latency. There's also no memory protection: vLLM pre-allocates `--gpu-memory-utilization` × total memory at startup, so two vLLM pods with the default 0.9 on one time-sliced GPU means the second one fails to start.
+
+### MPS, precisely
+
+Normally kernels from different processes **never run at the same time**. MPS funnels all clients through one server context, so a small kernel from tenant A can run on idle SMs while tenant B's kernel runs on the rest. That's great for many small workloads, like inference servers with small batches. You can cap each client's share of SMs (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=30`) and its pinned memory (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`). What MPS **can't** partition is memory bandwidth and L2 cache, and decode is bandwidth-bound (module 02). A heavy tenant still slows the light one, just less than with time-slicing.
+
+### MIG, precisely
+
+MIG cuts the GPU into **slices of 1/7th of the compute** and roughly 1/8th of the memory. You combine slices into GPU instances using fixed profiles:
+
+| Profile (A100 40GB) | Profile (H100 80GB) | Compute slices | Max count |
+|---|---|---|---|
+| `1g.5gb` | `1g.10gb` | 1/7 | 7 |
+| `2g.10gb` | `2g.20gb` | 2/7 | 3 |
+| `3g.20gb` | `3g.40gb` | 3/7 | 2 |
+| `4g.20gb` | `4g.40gb` | 4/7 | 1 |
+| `7g.40gb` | `7g.80gb` | 7/7 | 1 |
+
+Each instance has its own memory **and** its own memory controllers, so tenant B's bandwidth hogging can't touch tenant A. The trade-off: a 3g instance is permanently 3/7 of a GPU, even when the rest of the card is idle. **MIG buys predictability with peak speed.**
+
+## Predict first: a toy interference model
+
+Before measuring, build intuition. Here tenant A is a latency-sensitive decode loop: every 30 ms it needs a 6 ms step of full-GPU work. Tenant B is a batch job that always has work queued. The model is deliberately simple. Time-slicing makes A wait for B's slices; MPS runs both at once but A only gets part of the SMs and bandwidth; MIG gives A a fixed fraction of the GPU no matter what B does.
+
+**Predict before you run it:** which mode gives A the best *median* step time when B is busy? Which gives the best *p99*? Which is best when B is idle?
+
+<PyRunner
+  title="Python · noisy neighbour under time-slicing, MPS and MIG"
+  code={`
+import random
+random.seed(0)
+
+A_WORK = 6.0        # ms of full-GPU time per decode step for tenant A
+SLICE = 4.0         # ms time slice when two contexts compete (illustrative)
+SWITCH = 0.5        # ms context-switch cost each time the GPU changes owner
+MPS_SHARE = (0.45, 0.85)  # A's effective share under MPS: small decode kernels overlap with B's,
+                          # but bandwidth and L2 are shared, so it varies with what B is doing
+MIG_FRACTION = 3 / 7      # A's MIG instance, e.g. 3g of 7g
+N = 2000
+
+def pct(xs, p):
+    xs = sorted(xs)
+    return xs[int(round((len(xs) - 1) * p / 100))]
+
+def time_slicing(b_busy):
+    out = []
+    for _ in range(N):
+        if not b_busy:
+            out.append(A_WORK)
+            continue
+        t = random.uniform(0, SLICE)        # wait for B's current slice to end
+        remaining = A_WORK
+        while remaining > 0:
+            run = min(SLICE, remaining)
+            t += run
+            remaining -= run
+            if remaining > 0:
+                t += SWITCH + SLICE + SWITCH   # B gets the GPU back, then A again
+        out.append(t + SWITCH)
+    return out
+
+def mps(b_busy):
+    out = []
+    for _ in range(N):
+        share = random.uniform(*MPS_SHARE) if b_busy else 1.0
+        out.append(A_WORK / share)
+    return out
+
+def mig(b_busy):
+    return [A_WORK / MIG_FRACTION for _ in range(N)]   # B is irrelevant
+
+print(f"{'mode':<14}{'B':<6}{'p50 ms':>8}{'p95 ms':>8}{'p99 ms':>8}")
+for name, fn in [("time-slicing", time_slicing), ("MPS", mps), ("MIG 3g", mig)]:
+    for busy in (False, True):
+        xs = fn(busy)
+        print(f"{name:<14}{'busy' if busy else 'idle':<6}{pct(xs,50):>8.1f}{pct(xs,95):>8.1f}{pct(xs,99):>8.1f}")
+`}
+/>
+
+Things to try: set `SLICE = 1.0` and then `SLICE = 8.0`, and set `SWITCH = 0`. Make MIG a `1g` slice (`1 / 7`). Set `MPS_SHARE` to `(0.25, 0.5)` to model a much heavier neighbour, then to `(0.7, 0.85)`, which is roughly what capping B with `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` buys A. When does MIG stop being worth its slower median?
+
+The [capacity simulator](/playground#capacity) from module 15 is the other half of this story. A tenant whose per-request time gets 1.5× longer also has less headroom before its queue explodes.

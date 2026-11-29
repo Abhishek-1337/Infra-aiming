@@ -1,0 +1,124 @@
+## Build it: tensor-parallel tinyserve
+
+vLLM's `--tensor-parallel-size` hides everything interesting. Your engine from modules 07–08 is a good place to see it without the wrapping: `model.py` uses plain `nn.Linear` layers with Hugging Face names, so tensor parallelism means **swapping 7 linear layers per decoder layer** for parallel versions and changing nothing else.
+
+```python
+# tinyserve/tp.py (core of it)
+class ColumnParallelLinear(nn.Module):
+    """Keep my slice of the OUTPUT features. No communication."""
+    def __init__(self, linear, rank, world):
+        n = linear.out_features // world
+        self.weight = linear.weight[rank * n:(rank + 1) * n].clone()
+        self.bias = None if linear.bias is None else linear.bias[rank * n:(rank + 1) * n].clone()
+    def forward(self, x):
+        return F.linear(x, self.weight, self.bias)
+
+class RowParallelLinear(nn.Module):
+    """Keep my slice of the INPUT features -> a partial sum -> all_reduce(SUM)."""
+    def __init__(self, linear, rank, world):
+        n = linear.in_features // world
+        self.weight = linear.weight[:, rank * n:(rank + 1) * n].clone()
+        self.bias = linear.bias  # added ONCE, after the sum
+    def forward(self, x):
+        y = all_reduce(F.linear(x, self.weight))   # <- the only communication
+        return y if self.bias is None else y + self.bias
+
+def shard_model(model, rank, world):
+    for layer in model.model.layers:
+        a, m = layer.self_attn, layer.mlp
+        a.q_proj, a.k_proj, a.v_proj = (ColumnParallelLinear(l, rank, world) for l in (a.q_proj, a.k_proj, a.v_proj))
+        a.o_proj = RowParallelLinear(a.o_proj, rank, world)       # all-reduce #1
+        a.n_heads //= world; a.n_kv //= world                     # each rank runs attention on ITS heads
+        m.gate_proj, m.up_proj = (ColumnParallelLinear(l, rank, world) for l in (m.gate_proj, m.up_proj))
+        m.down_proj = RowParallelLinear(m.down_proj, rank, world) # all-reduce #2
+    model.cfg = replace(model.cfg, num_kv_heads=model.cfg.num_kv_heads // world, ...)  # smaller KV cache per rank
+```
+
+Three details are worth understanding, not just copying:
+
+1. **Why heads split cleanly.** `q_proj`'s output is heads laid side by side, so "rows `rank*n` to `(rank+1)*n`" is literally "heads `rank*h/tp` to …". Attention never mixes heads, so each rank runs attention on its own heads with **no communication**, and each rank's KV cache only stores its own KV heads. That is why TP also divides KV memory per GPU.
+2. **Why the TP size must divide the head counts.** SmolLM2-135M has 9 query heads and 3 KV heads: TP=3 works, TP=2 doesn't. That's the same error vLLM gives you (see the curiosity questions below). Qwen2.5-0.5B (14 heads / 2 KV heads) works with TP=2.
+3. **Every rank runs the whole engine.** Scheduler, sampler, everything. They stay in lockstep because they see identical inputs and, after each all-reduce, identical activations. `tp.py` checks this at the end by comparing a hash of every rank's output.
+
+<Project stage="11" title="Tensor-parallel tinyserve, measured">
+
+Goal: run tinyserve with TP over `torch.distributed`, prove the output is identical to TP=1, then explain the speed you get.
+
+```bash
+# baseline: one process
+python -m tinyserve.tp --device cpu --threads 9 --batch 4 --max-tokens 64
+# TP=3: three processes over gloo (CPU), 3 threads each (same 9 cores in total)
+torchrun --nproc-per-node 3 -m tinyserve.tp --device cpu --threads 3 --batch 4 --max-tokens 64
+# correctness: TP=3 == Hugging Face, token for token
+pytest -q tests/test_tp.py
+```
+
+The script prints `tokens_per_s`, `allreduce_calls`, `allreduce_seconds` and `allreduce_share` (the fraction of wall time this rank spent inside `all_reduce`).
+
+</Project>
+
+<Lab id="multi-gpu-tinyserve-tp" title="Tensor-parallel tinyserve: TP=1 vs TP=N, and where the time goes" level="intermediate" time="60 min" env="laptop CPU (gloo); optionally Kaggle 2× T4 (nccl)">
+
+<NoGpu title="This lab is designed to run on a CPU">
+
+The `gloo` backend runs collectives between CPU processes, so everything except the absolute numbers carries over. Then, if you can, repeat step 4 on Kaggle's free 2× T4 to see `nccl` over PCIe.
+
+</NoGpu>
+
+<Step n={1} title="Predict">
+
+SmolLM2-135M, 30 layers. Generating 64 tokens for 16 sequences: how many all-reduces will **each rank** do during decode? How big is each one (hidden = 576, float32)? Will TP=3 on one laptop be faster or slower than TP=1 with the same total number of cores? Write it down.
+
+</Step>
+
+<Step n={2} title="Run TP=1 and TP=3">
+
+Run the two commands from the project box. Use the same total thread count (9 vs 3×3) so the comparison is fair. Note `tokens_per_s` and `allreduce_share`.
+
+</Step>
+
+<Step n={3} title="Batch 1 vs batch 16">
+
+Repeat with `--prompt "The capital of France is" --batch 1` (a single sequence). Does the all-reduce share go up or down? Divide `allreduce_seconds` by `allreduce_calls` to get the time per all-reduce, and compare it with the message size.
+
+</Step>
+
+<Step n={4} title="On real GPUs (optional, Kaggle 2× T4)">
+
+```bash
+!pip install -q -e ./tinyserve   # or clone your own repo
+!torchrun --nproc-per-node 2 -m tinyserve.tp --model Qwen/Qwen2.5-0.5B-Instruct --dtype float16 --batch 4
+!python -m tinyserve.tp --model Qwen/Qwen2.5-0.5B-Instruct --dtype float16 --batch 4 --device cuda
+```
+
+Prefix the TP run with `NCCL_DEBUG=INFO` once and find the line naming the transport.
+
+</Step>
+
+<Hint>
+
+Step 1: 2 all-reduces per layer per step × 30 layers × 64 steps = 3,840 per rank, regardless of batch size. Each one carries `batch × 576 × 4` bytes. For one sequence that's 2.3 KB, which is tiny, so you're measuring **latency**, not bandwidth.
+
+</Hint>
+
+<Solution>
+
+Measured on an Apple M4 (10 cores), SmolLM2-135M, float32, 64 output tokens per sequence:
+
+| Run | Sequences | Output tok/s | All-reduce share of time | All-reduces / rank |
+|---|---|---|---|---|
+| TP=1, 9 threads | 16 | **506** | 0% | 0 |
+| TP=3 (gloo), 3 threads each | 16 | **319** | 47% | 3,840 (154 MB) |
+| TP=1, 9 threads | 1 | **41** | 0% | 0 |
+| TP=3 (gloo), 3 threads each | 1 | **21** | 57% | 3,840 (9 MB) |
+
+TP made it **slower**, and that's the right answer here. Two reasons, both important on real hardware too:
+
+1. **No new memory bandwidth.** TP speeds up decode because each GPU brings its **own** HBM, so 2 GPUs read the weights twice as fast. Three processes on one laptop share the same DRAM, so there's nothing to gain, only communication to pay for.
+2. **Latency-bound collectives.** One gloo all-reduce of 2.3 KB took about 0.44 ms (1.7 s / 3,840). NVLink does this in a few microseconds, PCIe in ~10–30 µs. With 60 all-reduces per token, 0.44 ms each adds ~26 ms per token, which is more than the whole compute.
+
+On 2× T4 (PCIe), expect TP=2 to be modestly faster than one T4 for a 0.5B model at batch 1, or even slower, for the same reason: tiny model, latency-bound all-reduces. TP pays off when the per-rank work (big matrices) dwarfs the per-call latency, which means big models on NVLink.
+
+</Solution>
+
+</Lab>

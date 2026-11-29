@@ -1,0 +1,164 @@
+## Lab 1: measure a noisy neighbour
+
+<Lab id="gpu-sharing-virtualization-noisy-neighbour" title="Two tenants on one GPU: time-slicing vs MPS" level="intermediate" time="60–90 min" env="1 NVIDIA GPU (T4 / L4 / A10G / 4090 is plenty) with root access, tinyserve or vLLM">
+
+<NoGpu title="Same experiment with CPU cores instead of SMs">
+
+Interference is a property of *any* shared resource. Do the identical measurement with two CPU containers, using cgroups the way MIG and MPS use the GPU:
+
+```bash
+# build an image from your tinyserve repo (module 13 has a proper Dockerfile):
+#   FROM python:3.12-slim / COPY . /app / RUN pip install -e /app
+docker build -t tinyserve:dev .
+
+run() {  # name, port, extra docker flags...
+  name=$1; port=$2; shift 2
+  docker run -d --name $name -p $port:8000 "$@" -e OMP_NUM_THREADS=2 tinyserve:dev \
+    python -m tinyserve.server --model HuggingFaceTB/SmolLM2-135M-Instruct \
+      --host 0.0.0.0 --port 8000 --device cpu
+}
+# Scenario 1, "time-slicing": both share the same 4 cores
+run tenant-a 8001 --cpuset-cpus 0-3
+run tenant-b 8002 --cpuset-cpus 0-3
+# Scenario 2, "MIG": each pinned to its own cores (docker rm -f both, then:)
+run tenant-a 8001 --cpuset-cpus 0-1
+run tenant-b 8002 --cpuset-cpus 2-3
+# Scenario 3, "MPS with a cap": shared cores, but B limited by CFS quota
+run tenant-a 8001 --cpuset-cpus 0-3
+run tenant-b 8002 --cpuset-cpus 0-3 --cpus 1
+```
+
+Then follow steps 3–5 below against ports 8001 and 8002, with lower concurrency (B: 8, A: 1). On Docker Desktop, `--cpuset-cpus` refers to the VM's CPUs. Give the VM at least 4 in its settings. Also try leaving `OMP_NUM_THREADS` unset: PyTorch starts one thread per visible core in **both** containers, they oversubscribe the CPU, and the latency gets dramatically worse. That's a real-world noisy-neighbour bug.
+
+</NoGpu>
+
+<Step n={1} title="See how the GPU reaches your processes">
+
+```bash
+ls -l /dev/nvidia*                                  # device files, major number 195
+cat /proc/driver/nvidia/version                     # the one kernel driver everyone shares
+docker run --rm --gpus all ubuntu ls -l /dev | grep nvidia   # same files, inside a container
+nvidia-smi --query-gpu=name,memory.total,compute_mode --format=csv
+```
+
+`compute_mode` should be `Default`, which means several processes may share the GPU (time-slicing).
+
+</Step>
+
+<Step n={2} title="Start two tenants on the same GPU">
+
+Each needs a memory budget, or the first one takes everything.
+
+```bash
+# tinyserve: cap KV memory with --num-kv-blocks (pick numbers that fit half the GPU)
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8001 --num-kv-blocks 2000 &
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8002 --num-kv-blocks 2000 &
+
+# or vLLM: split memory explicitly (add --dtype half on a T4)
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8001 --gpu-memory-utilization 0.42 &
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8002 --gpu-memory-utilization 0.42 &
+
+nvidia-smi --query-compute-apps=pid,used_memory --format=csv   # both processes, one GPU
+```
+
+</Step>
+
+<Step n={3} title="Baseline: tenant A alone">
+
+Tenant A is the "interactive user": low concurrency, short outputs.
+
+```bash
+python -m tinyserve.bench --base-url http://localhost:8001/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+  --num-prompts 100 --concurrency 2 --input-len 256 --output-len 64 --json a-alone.json
+```
+
+Record the p50 and p95 for TTFT and ITL.
+
+</Step>
+
+<Step n={4} title="Add the noisy neighbour (time-slicing)">
+
+In a second terminal, start tenant B's batch load and **keep it running**, with high concurrency and long outputs:
+
+```bash
+python -m tinyserve.bench --base-url http://localhost:8002/v1 --model Qwen/Qwen2.5-0.5B-Instruct \
+  --num-prompts 2000 --concurrency 64 --input-len 1024 --output-len 512 --json b-load.json
+```
+
+While B runs, repeat step 3 for A, saving to `a-timeslice.json`. Watch `nvidia-smi dmon -s u` in a third terminal.
+
+</Step>
+
+<Step n={5} title="Switch to MPS and repeat">
+
+Stop both servers. Start the MPS control daemon **before** the servers, then restart them:
+
+```bash
+sudo nvidia-smi -i 0 -c EXCLUSIVE_PROCESS     # recommended with MPS: only the MPS server owns the GPU
+sudo nvidia-cuda-mps-control -d               # start the daemon
+# restart both servers as in step 2 (same user as the daemon), then repeat steps 3–4 → a-mps.json
+nvidia-smi                                    # you should see an "nvidia-cuda-mps-server" process
+```
+
+Then cap the neighbour: restart **only tenant B** with `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=30` in its environment and measure again (`a-mps-capped.json`).
+
+When you're done:
+
+```bash
+echo quit | sudo nvidia-cuda-mps-control
+sudo nvidia-smi -i 0 -c DEFAULT
+```
+
+</Step>
+
+<Hint>
+
+- If the second server dies at startup with an out-of-memory error, the first one grabbed too much memory. Lower `--gpu-memory-utilization` or `--num-kv-blocks`.
+- If clients hang after you start MPS, the server processes were probably started as a different user than the daemon, or were started before it. Restart them after the daemon is up.
+- On Colab or Kaggle, steps 1–4 work (two background processes). MPS usually needs control over the host that notebook containers don't give you. Treat step 5 as a read-along there.
+
+</Hint>
+
+<Solution>
+
+A typical shape (exact numbers depend heavily on the GPU and model):
+
+| Run | TTFT p95 | ITL p95 | What happened |
+|---|---|---|---|
+| A alone | 1× | 1× | Baseline |
+| A + B, time-slicing | 2–5× | 2–4× | A's short decode steps wait behind B's slices. Spiky ITL |
+| A + B, MPS | 1.5–2.5× | 1.3–2× | Kernels overlap, but bandwidth and L2 are shared |
+| A + B, MPS, B capped at 30% | 1.2–1.8× | 1.2–1.5× | Better for A. B's throughput drops |
+
+The lesson: **sharing works for throughput, but costs tail latency**, and the only mode that gets A close to "alone" is hardware partitioning (MIG, lab 2) or a separate GPU. B's total throughput (in `b-load.json`) often barely changes between modes, which is why "average GPU utilization went up" can hide a worse user experience.
+
+</Solution>
+
+</Lab>
+
+<Project stage="module 14" title="Make tinyserve a good neighbour">
+
+tinyserve was written assuming it owns the device. Before you co-locate two copies, make it safe to share:
+
+1. **Respect a memory budget.** If the KV cache is sized from *free* memory, two instances that start at the same time race each other. Add a `--gpu-memory-fraction` flag that sizes the KV pool the way vLLM's `--gpu-memory-utilization` does:
+
+   ```text
+   kv_bytes = fraction × total_device_memory − weight_bytes − activation_reserve
+   ```
+
+   The reference version is `kv_budget_gb()` in `tinyserve/server.py`. On CPU it treats physical RAM as "device memory"; on Apple Silicon it uses `torch.mps.recommended_max_memory()`.
+2. **Fail loudly and early.** If the budget can't hold the weights plus activations, exit at startup with a clear message, not with a CUDA OOM on the first request. Try `--gpu-memory-fraction 0.000001` to see the reference's message.
+3. **Report it.** `/health` already returns `kv_cache_bytes`, and `/metrics` exposes `tinyserve:kv_cache_usage_perc` (module 15).
+4. **Re-run lab 1** with two instances at `--gpu-memory-fraction 0.45` each, instead of hand-picked `--num-kv-blocks`. Then start a third at 0.45. Did it fail the way you designed it to?
+
+```bash
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8001 --gpu-memory-fraction 0.45 &
+python -m tinyserve.server --model Qwen/Qwen2.5-0.5B-Instruct --port 8002 --gpu-memory-fraction 0.45 &
+curl -s localhost:8001/health   # kv_cache_bytes: how big a pool did each one get?
+```
+
+**Stretch:** the fraction is only a promise. Nothing stops a buggy instance from allocating more. On CUDA, also call `torch.cuda.set_per_process_memory_fraction(fraction)` at startup so PyTorch's allocator enforces it, then try to break it. MIG is the hardware version of the same promise.
+
+Write the before/after table in your `RESULTS.md`.
+
+</Project>

@@ -1,0 +1,58 @@
+<Curiosity>
+
+- Fine-tune the same adapter with `r=4`, `r=16` and `r=64`. How do adapter size, peak memory, training speed and output quality change? Is there a point where bigger rank stops helping?
+- vLLM can serve many LoRA adapters at once. What happens to throughput if every request in a batch uses a *different* adapter? Look up how vLLM and S-LoRA / Punica batch mixed adapters.
+- Why does gradient checkpointing make training ~30% slower but use so much less memory? Which part of the computation gets done twice?
+- Look at the `nvidia-smi` power draw during training vs during inference decode on the same GPU. Which one is closer to the power limit, and why?
+
+</Curiosity>
+
+<Notebook id="finetuning-training-infra-notes" prompt="Peak memory predicted vs measured, training time, adapter size, and what changed between base and fine-tuned outputs:" />
+
+<Quiz
+  id="finetuning-training-infra"
+  questions={[
+    {
+      q: "Roughly how many bytes per trainable parameter does mixed-precision AdamW training need, before activations?",
+      options: ["2", "4", "~16", "~64"],
+      answer: 2,
+      explain: "BF16 weights (2) + BF16 grads (2) + FP32 master weights (4) + Adam m and v (4 + 4) ≈ 16 bytes."
+    },
+    {
+      q: "Why does QLoRA fit large models on small GPUs?",
+      options: ["It trains fewer layers", "The frozen base is stored in 4-bit and only small LoRA matrices are trained with optimizer state", "It skips the backward pass", "It uses CPU memory for everything"],
+      answer: 1,
+      explain: "4-bit base weights shrink the biggest term; only the tiny adapter needs gradients and optimizer state."
+    },
+    {
+      q: "What does ZeRO-3 / full FSDP shard across data-parallel GPUs?",
+      options: ["Only the data", "Optimizer state only", "Optimizer state, gradients and the weights themselves", "Only activations"],
+      answer: 2,
+      explain: "Stage 1 shards optimizer state, stage 2 adds gradients, stage 3 (FSDP full sharding) adds parameters."
+    },
+    {
+      q: "Using 6·N·D, about how many FLOPs does training a 1B-parameter model on 20B tokens take?",
+      options: ["1.2 × 10^17", "1.2 × 10^20", "1.2 × 10^23", "6 × 10^9"],
+      answer: 1,
+      explain: "6 × 1e9 × 20e9 = 1.2e20 FLOPs. At 400 TFLOP/s sustained, that's about 3.5 GPU-days."
+    },
+    {
+      q: "Why do large training jobs need gang scheduling?",
+      options: ["To save power", "All ranks must start together; a partially started job just idles its GPUs waiting for the rest", "Kubernetes requires it", "It makes checkpoints smaller"],
+      answer: 1,
+      explain: "Synchronous distributed training can't make progress until every worker is up, so all-or-nothing placement avoids deadlocks and waste."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "LoRA: Low-Rank Adaptation of Large Language Models", url: "https://arxiv.org/abs/2106.09685", type: "paper", note: "The original LoRA paper." },
+    { title: "QLoRA: Efficient Finetuning of Quantized LLMs", url: "https://arxiv.org/abs/2305.14314", type: "paper", note: "NF4, double quantization, paged optimizers." },
+    { title: "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models", url: "https://arxiv.org/abs/1910.02054", type: "paper", note: "Where the 16 bytes/param accounting and sharding stages come from." },
+    { title: "The Ultra-Scale Playbook", url: "https://huggingface.co/spaces/nanotron/ultrascale-playbook", type: "book", note: "Free interactive book on every parallelism strategy, with real measurements." },
+    { title: "Hugging Face PEFT", url: "https://github.com/huggingface/peft", type: "repo", note: "LoRA and friends; the library under most fine-tuning tools." },
+    { title: "Unsloth", url: "https://github.com/unslothai/unsloth", type: "repo", note: "Fast, memory-efficient single-GPU fine-tuning with ready notebooks." },
+    { title: "PyTorch FSDP tutorial", url: "https://pytorch.org/tutorials/intermediate/FSDP_tutorial.html", type: "docs", note: "Sharded data parallel training from the source." }
+  ]}
+/>

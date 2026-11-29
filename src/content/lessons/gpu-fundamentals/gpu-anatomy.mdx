@@ -1,0 +1,50 @@
+## You don't need to write CUDA. You need to estimate.
+
+An infra engineer rarely writes kernels. But you constantly answer questions like "how many tokens/s should this GPU do?", "is an L40S or an A100 better for this?", or "why didn't the upgrade help?". All of them can be answered with **three numbers from the spec sheet** and one idea: the roofline.
+
+## A GPU in one picture
+
+```text
+ GPU (e.g. H100 SXM)
+ ┌──────────────────────────────────────────────────────────┐
+ │  132 SMs (streaming multiprocessors)                       │
+ │  ┌──────────┐ ┌──────────┐ ┌──────────┐      ┌──────────┐  │
+ │  │ SM       │ │ SM       │ │ SM       │ ...  │ SM       │  │
+ │  │ CUDA     │ │ cores +  │ │ tensor   │      │ regs +   │  │
+ │  │ cores    │ │ tensor   │ │ cores    │      │ shared   │  │
+ │  │ 256KB    │ │ cores    │ │          │      │ mem/L1   │  │
+ │  └──────────┘ └──────────┘ └──────────┘      └──────────┘  │
+ │                 L2 cache (~50 MB)                           │
+ ├──────────────────────────────────────────────────────────┤
+ │      HBM3 memory: 80 GB at ~3.35 TB/s                      │
+ └──────────────────────────────────────────────────────────┘
+          │ NVLink (~900 GB/s total) to other GPUs
+          │ PCIe 5 (~64 GB/s) to the CPU
+```
+
+- **SMs** are the independent processors. Work is split into thread blocks that are scheduled onto SMs.
+- **Tensor cores** do small matrix multiplies (for example a 16×16 tile) in one instruction. Almost all LLM FLOPs go through them, and they're why the headline TFLOPs number is so big. They only reach that speed at low precision (BF16, FP8, FP4).
+- **The memory hierarchy** goes from tiny and blazing fast (registers, shared memory: tens of TB/s) to big and comparatively slow (HBM: a few TB/s), then much slower (PCIe to the CPU: tens of GB/s).
+
+<KeyIdea>
+Compute is cheap and plentiful. Moving bytes from HBM to the SMs is the expensive part. Most performance work is about moving fewer bytes, or doing more math per byte moved.
+</KeyIdea>
+
+## The three numbers on the spec sheet
+
+| GPU | VRAM | Memory bandwidth | Dense BF16 tensor TFLOPs | FLOPs per byte (ridge) |
+|---|---|---|---|---|
+| T4 | 16 GB | 320 GB/s | 65 | ~200 |
+| L4 | 24 GB | 300 GB/s | 121 | ~400 |
+| A10G | 24 GB | 600 GB/s | ~70 | ~115 |
+| RTX 4090 | 24 GB | 1,008 GB/s | ~165 | ~165 |
+| A100 80GB | 80 GB | 2,039 GB/s | 312 | ~150 |
+| H100 SXM | 80 GB | 3,350 GB/s | 989 | ~295 |
+| H200 | 141 GB | 4,800 GB/s | 989 | ~205 |
+| MI300X | 192 GB | 5,300 GB/s | 1,307 | ~250 |
+
+(Approximate. Spec sheets often quote TFLOPs "with sparsity", which is 2× the dense number. Always use dense.)
+
+1. **VRAM**: does the model fit? (Module 03 and 04.)
+2. **Memory bandwidth**: how fast can you read the weights? This sets the speed of LLM token generation.
+3. **Tensor TFLOPs**: how fast can you do math? This sets the speed of processing long prompts and of training.

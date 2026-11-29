@@ -1,0 +1,61 @@
+<Notebook id="distributed-notes" prompt="KV bytes per token (predicted vs /stats), colocated vs disaggregated under mixed load (ITL p99, throughput), TP across containers with/without netem, the NCCL transport you saw:" />
+
+<Curiosity>
+
+- The proxy sends the KV only **after** prefill finishes. Real systems stream each layer's KV as soon as that layer is done, overlapping transfer with compute. How much of the ~157 ms handoff could that hide? Try it: export per layer inside `Attention.forward`.
+- With prefix caching on the **decode** worker, a second request with the same system prompt doesn't need that part of the KV shipped at all. What would the proxy need to know to skip it? (This is the core idea of Mooncake's KV store and llm-d's KV-aware routing.)
+- Prefill and decode workers are both just tinyserve. What ratio of prefill to decode workers would you run for RAG (8k-token prompts, 200-token answers) versus a coding agent (2k-token prompts, 2k-token answers)?
+- Put the decode worker on a GPU and the prefill worker on a CPU. The KV crosses dtypes and devices. Does the output still match? What does that tell you about heterogeneous disaggregation?
+- Why is expert parallelism's all-to-all harder on a network than tensor parallelism's all-reduce? Think about message sizes, who talks to whom, and load imbalance.
+
+</Curiosity>
+
+<Quiz
+  id="distributed-inference-networking"
+  questions={[
+    {
+      q: "A node has 8 GPUs and 8× 400 Gb/s NICs. Roughly how does per-GPU cross-node bandwidth compare with NVLink 4 inside the node?",
+      options: ["About the same", "About 50 GB/s vs ~450 GB/s: roughly 10× less", "Cross-node is faster because of RDMA", "About 400 GB/s vs 450 GB/s"],
+      answer: 1,
+      explain: "400 Gb/s is 50 GB/s. That 10× cliff is why tensor parallelism stays inside the node."
+    },
+    {
+      q: "Your multi-node job works but is 10× slower than expected. NCCL_DEBUG=INFO shows `NET/Socket`. What does it mean?",
+      options: ["Everything is fine", "NCCL fell back to TCP sockets instead of RDMA (InfiniBand/RoCE)", "NVLink is disabled", "The model is too big"],
+      answer: 1,
+      explain: "Check nvidia-peermem, RDMA device mounts in the container, and NCCL_IB_HCA. You want NET/IB."
+    },
+    {
+      q: "Why does disaggregating prefill and decode help decode latency under mixed load?",
+      options: ["The KV cache becomes smaller", "Decode GPUs never have to run long prefills, so token gaps no longer spike when long prompts arrive", "Prefill becomes memory-bound", "It removes the need for a KV cache"],
+      answer: 1,
+      explain: "Prefill/decode interference goes away. The price is shipping KV between pools."
+    },
+    {
+      q: "Llama-70B has ~320 KiB of KV per token. Roughly how much has to move for a 4,096-token prompt in a disaggregated setup?",
+      options: ["~1.3 MB", "~13 MB", "~1.3 GB", "~13 GB"],
+      answer: 2,
+      explain: "320 KiB × 4,096 ≈ 1.34 GB. Fine over RDMA (tens of ms), painful over TCP."
+    },
+    {
+      q: "In tinyserve's disaggregated setup, why doesn't a slower network increase TTFT much?",
+      options: ["The network isn't used", "The proxy streams the first token from the prefill worker before forwarding the KV to the decode worker", "TTFT is measured on the decode worker", "The KV is compressed to zero"],
+      answer: 1,
+      explain: "The transfer delays the second token instead. Real systems overlap the transfer with prefill to hide it."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized LLM Serving", url: "https://arxiv.org/abs/2401.09670", type: "paper", note: "The case for disaggregation, with the goodput framing from module 06." },
+    { title: "Splitwise: Efficient Generative LLM Inference Using Phase Splitting", url: "https://arxiv.org/abs/2311.18677", type: "paper", note: "Different hardware for prefill and decode, from Microsoft." },
+    { title: "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving", url: "https://arxiv.org/abs/2407.00079", type: "paper", note: "Production disaggregation with a distributed KV cache store." },
+    { title: "NCCL user guide: environment variables", url: "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html", type: "docs", note: "Every knob in the table above, and many more." },
+    { title: "NVIDIA nccl-tests", url: "https://github.com/NVIDIA/nccl-tests", type: "repo", note: "The standard way to measure collectives, including busbw vs algbw (see its PERFORMANCE.md)." },
+    { title: "vLLM: parallelism and scaling (multi-node)", url: "https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html", type: "docs", note: "TP + PP across nodes with Ray, and expert parallel." },
+    { title: "llm-d", url: "https://github.com/llm-d/llm-d", type: "repo", note: "Kubernetes-native distributed inference: disaggregation and KV-aware routing." },
+    { title: "NVIDIA Dynamo", url: "https://github.com/ai-dynamo/dynamo", type: "repo", note: "Datacenter-scale inference framework with disaggregated serving and NIXL KV transfer." },
+    { title: "Megatron-LM", url: "https://arxiv.org/abs/1909.08053", type: "paper", note: "Where tensor parallelism comes from. Revisit it with the network numbers in mind." }
+  ]}
+/>

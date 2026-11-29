@@ -1,0 +1,56 @@
+<Curiosity>
+
+- Your cost per token *falls* as batch size grows, but each user's token speed *falls* too. Where's the sweet spot for a chat app versus a nightly batch summarization job? Try both in the [decode speed estimator](/learn/gpu-fundamentals).
+- Electricity: an H100 SXM can draw ~700 W. At $0.15/kWh, what does one GPU cost in power per month at full load? How does that compare to its rental price, and what does the difference tell you about what you're really paying for?
+- If a provider sells an open 8B model at $0.05 per 1M tokens, what utilization and throughput would *they* need to make money? Is it plausible?
+- What happens to your capacity plan if the average output length doubles because a prompt change made the model chattier? Who on the team would notice first?
+
+</Curiosity>
+
+<Notebook id="cost-capacity-notes" prompt="My measured goodput, $/1M tokens at 100% / 30% / 10% utilization, and my break-even utilization vs an API:" />
+
+<Quiz
+  id="cost-capacity"
+  questions={[
+    {
+      q: "Same GPU, same model. Why can cost per 1M tokens vary by 10× or more between two deployments?",
+      options: ["Different CUDA versions", "Different average utilization", "Different tokenizers", "Cloud providers randomize prices"],
+      answer: 1,
+      explain: "The hourly cost is fixed. Tokens served per hour depends on how busy the GPU is, so unit cost scales inversely with utilization."
+    },
+    {
+      q: "Which throughput number should go into a cost model?",
+      options: ["The peak tokens/s at maximum batch size", "The throughput at the highest load that still meets your latency SLO (goodput)", "The vendor's spec-sheet TFLOPs", "Single-request tokens/s"],
+      answer: 1,
+      explain: "Peak throughput usually comes with latency nobody would accept. Goodput is what you can actually serve."
+    },
+    {
+      q: "Peak load is 6 req/s, each request takes 5 s end to end. Roughly how many requests are in flight?",
+      options: ["1.2", "6", "30", "300"],
+      answer: 2,
+      explain: "Little's Law: in-flight = arrival rate × time in system = 6 × 5 = 30."
+    },
+    {
+      q: "Why does latency 'explode' as utilization approaches 100%?",
+      options: ["GPUs overheat", "Random arrivals mean queues form, and with no spare capacity they can't drain", "The KV cache gets corrupted", "Kubernetes throttles the pods"],
+      answer: 1,
+      explain: "Queueing theory: waiting time grows like 1/(1 − utilization). Near 100% even small bursts create long queues."
+    },
+    {
+      q: "When is spot capacity a reasonable choice for inference?",
+      options: ["Never", "For a single production replica", "For extra replicas behind a load balancer, with an on-demand floor and fast model loading", "Only for training"],
+      answer: 2,
+      explain: "Spot can disappear with little notice. Use it for capacity you can lose, not for the only copy of your service."
+    }
+  ]}
+/>
+
+<GoDeeper
+  links={[
+    { title: "vLLM docs: benchmarking (vllm bench)", url: "https://docs.vllm.ai/en/latest/contributing/benchmarks.html", type: "docs", note: "How the official serving benchmarks work and what they report." },
+    { title: "Little's Law (Wikipedia)", url: "https://en.wikipedia.org/wiki/Little%27s_law", type: "docs", note: "The single most useful formula in capacity planning." },
+    { title: "Erlang C formula (Wikipedia)", url: "https://en.wikipedia.org/wiki/Erlang_(unit)#Erlang_C_formula", type: "docs", note: "The queueing model behind the capacity simulator." },
+    { title: "Google SRE Book: Handling Overload", url: "https://sre.google/sre-book/handling-overload/", type: "book", note: "Capacity, load shedding and why 'just add servers' isn't a plan." },
+    { title: "FinOps Foundation: FinOps for AI", url: "https://www.finops.org/topic/finops-for-ai/", type: "docs", note: "How organizations track and allocate AI spend." }
+  ]}
+/>

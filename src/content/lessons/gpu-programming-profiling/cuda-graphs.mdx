@@ -1,0 +1,111 @@
+## CUDA graphs: launch the whole step at once
+
+A **CUDA graph** records a sequence of kernel launches once, then replays all of them with a single CPU call. The GPU runs kernel after kernel with no CPU in between, so the gaps disappear.
+
+The catch is that a graph replays **exactly** what it recorded: the same kernels, the same shapes, the same memory addresses. So tinyserve's `cudagraph.DecodeGraphRunner` follows the same rules vLLM does:
+
+1. **Static buffers.** Inputs (token ids, positions, slot indices, mask) live in tensors allocated once. Each step **copies** new values into them, then replays.
+2. **Shape buckets.** The context length changes every step, so we round it up to a multiple of 256 and pad the gather table with slot 0 under a `False` mask. There's one graph per (batch size, context bucket), captured lazily the first time it's needed. (vLLM also pads the batch to a few bucket sizes and points padding rows at a dummy slot.)
+3. **Decode only.** Prefill has variable shapes and is compute-bound anyway, so it runs eagerly.
+4. **Same math.** The runner calls the same `model.forward`, just with static inputs. You can run its static-buffer path *without* capture on a CPU, and the test suite does: `test_static_decode_path_matches` checks it against Hugging Face token for token.
+
+```python
+# the heart of DecodeGraphRunner._capture
+s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s):
+    for _ in range(2):
+        self._forward(bufs)            # warm up: cuBLAS picks algorithms, workspaces get allocated
+torch.cuda.current_stream().wait_stream(s)
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g, pool=self.pool):
+    out = self._forward(bufs)          # recorded, not executed
+...
+self._fill(bufs, tokens, positions, ...)   # every step: copy new inputs in
+g.replay()                                 # one launch for ~1,400 kernels
+return out.clone()                         # the output buffer is reused by the next replay
+```
+
+**`torch.compile`** is the other route. `torch.compile(model, mode="reduce-overhead")` fuses elementwise ops into generated Triton kernels *and* uses CUDA graphs. vLLM compiles its model with `torch.compile` and captures CUDA graphs by default, and that's a big part of why it decodes so much faster than tinyserve.
+
+<Lab id="gpu-programming-profiling-graphs" title="CUDA graphs for tinyserve decode" level="advanced" time="60 min" env="NVIDIA GPU: Colab/Kaggle T4 (free) is enough">
+
+<NoGpu title="Understand the mechanism on CPU, borrow the GPU numbers">
+
+CUDA graphs need CUDA. Without it:
+
+1. Run `pytest tests/test_kernels.py -k static_decode -v`. It drives the exact static-buffer, bucketed code path on your CPU and checks the output against Hugging Face.
+2. In `tests/test_kernels.py`, change `k_bucket=16` to `k_bucket=1`, then to `4096`. Re-run and look at `len(runner.entries)`. That's how many graphs you'd capture. What does each choice cost in capture time and memory?
+3. Read the solution's expected effects. Then, in a free Kaggle/Colab session, run steps 2–3 to replace our expectations with your own measurements.
+
+</NoGpu>
+
+<Step n={1} title="Correctness on the GPU">
+
+```bash
+cd tinyserve
+pip install -e ".[dev]"
+pytest tests/test_kernels.py -v       # includes test_cuda_graph_decode_matches_eager on CUDA
+```
+
+</Step>
+
+<Step n={2} title="Decode-step time, eager vs graphs, batch 1 and 8">
+
+```bash
+for b in 1 8; do
+  python -m tinyserve.profiling --device cuda --batch $b --bandwidth-gbs 320
+  python -m tinyserve.profiling --device cuda --batch $b --bandwidth-gbs 320 --cuda-graphs
+  python -m tinyserve.profiling --device cuda --batch $b --bandwidth-gbs 320 --cuda-graphs --use-triton-kernels --fuse-projections
+done
+```
+
+</Step>
+
+<Step n={3} title="End to end: ITL under load">
+
+```bash
+python -m tinyserve.server --device cuda --port 8000 &                 # eager
+python -m tinyserve.bench --base-url http://localhost:8000/v1 --model HuggingFaceTB/SmolLM2-135M-Instruct \
+  --num-prompts 64 --concurrency 1 --output-len 128
+# restart with --cuda-graphs (and then all three flags), and repeat at --concurrency 1 and 8
+```
+
+</Step>
+
+<Hint>
+
+If the first requests are slow with `--cuda-graphs`, that's capture: each new (batch size, context bucket) gets recorded once. Warm the server up with a few requests before measuring. If you change `max_num_seqs`, the number of possible graphs changes too.
+
+</Hint>
+
+<Solution>
+
+Expected on a **T4** with SmolLM2-135M in fp16 (not measured by us):
+
+- **Eager, batch 1:** far above the 0.84 ms floor, typically **10–25 ms per step**. Nsight shows short kernels separated by gaps.
+- **CUDA graphs, batch 1:** a **several-fold** drop in step time and ITL, because the per-kernel CPU cost disappears. What remains is the actual kernel time plus the per-step Python (`schedule`, `prepare`, `sample`), which now becomes the biggest slice. That's the next thing vLLM optimizes (the scheduler runs in C++, with async output processing).
+- **Batch 8:** a smaller relative gain, because each kernel does more work and the gaps matter less.
+- **Triton + GEMM fusion on top:** a smaller further gain, since there are fewer kernels inside the graph.
+- vLLM on the same T4 will still be faster, thanks to fused attention kernels (FlashAttention/FlashInfer), `torch.compile`'d layers, and a C++ scheduler. You can now name each of those reasons and point to it in a profile.
+
+</Solution>
+
+</Lab>
+
+<Project stage="09" title="Checkpoint: a faster tinyserve, with proof">
+
+What your tinyserve should have now:
+
+- `tinyserve/profiling.py`: `prof_range` around `schedule` / `prepare` / `forward` / `sample`, and a CLI with `--mode timing|torch|nvtx`.
+- `tinyserve/kernels/`: a PyTorch reference, Triton kernels for RMSNorm and SiLU×mul, `fuse_projections`, and `cuda/` with the C examples.
+- `tinyserve/cudagraph.py`: `DecodeGraphRunner` with static buffers and context buckets.
+- Server flags `--fuse-projections`, `--use-triton-kernels` and `--cuda-graphs`, each opt-in and each covered by a test that keeps greedy output identical to Hugging Face.
+
+**Add to `RESULTS.md`:**
+- A table of decode-step time at batch 1 and 8 for eager, fused, graphs, and all of them together, next to the roofline floor.
+- One profiler screenshot or trace per configuration.
+- **Your ranking of the remaining gap to vLLM**, now with evidence.
+
+Tag it: `git tag stage-09-kernels-graphs`.
+
+</Project>

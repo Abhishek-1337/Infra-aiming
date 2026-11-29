@@ -1,0 +1,43 @@
+## Where to go next
+
+You now have the whole loop: hardware, runtime, serving, platform, operations, cost. From here, people tend to specialize.
+
+### Career paths
+
+- **Inference / model-serving engineer.** Make models faster and cheaper: engine internals, kernels, quantization, speculative decoding, scheduling. Contribute to vLLM or SGLang; read their design docs and RFCs.
+- **ML platform engineer.** Build the internal platform: Kubernetes, gateways, multi-tenancy, model registry, CI/CD for models, developer experience. Your capstone is a mini version of this job.
+- **GPU cluster / HPC engineer.** Run the hardware: InfiniBand/RoCE networking, Slurm or Kubernetes at thousands of GPUs, health checking, storage, scheduling fairness, failure handling for training runs.
+- **ML systems / performance engineer.** Profiling (Nsight Systems/Compute, PyTorch profiler), distributed training efficiency (MFU), compilers (torch.compile, Triton).
+
+### Deep-dive topics
+
+- **CUDA and Triton kernels:** write a matmul and a softmax kernel; read FlashAttention to see why IO-awareness matters.
+- **Disaggregated prefill/decode:** run prefill and decode on different GPU pools and move the KV cache between them. Read DistServe and the Splitwise paper, then look at how vLLM, SGLang and NVIDIA Dynamo implement it.
+- **llm-d:** a Kubernetes-native distributed inference stack built around vLLM with KV-cache-aware routing and disaggregation.
+- **NVIDIA Dynamo:** a datacenter-scale inference framework with disaggregated serving and KV cache management across nodes.
+- **KV cache offloading and sharing:** LMCache, tiered KV storage in CPU memory and SSD, cross-request reuse.
+- **MoE serving:** expert parallelism and all-to-all communication for models like DeepSeek-V3 and Qwen3 MoE.
+- **Structured output and agents at scale:** constrained decoding (xgrammar, outlines), tool-calling workloads with long, repeated contexts.
+
+<Curiosity>
+
+- Your platform's biggest cost is probably idle GPU time. What would it take to share the same GPUs between your interactive endpoint (daytime) and batch jobs (nighttime)? What could go wrong?
+- If traffic grew 100×, which component in your diagram would break first? Prove it with a load test, or argue it with numbers.
+- Which single change gave you the biggest improvement in $/1M tokens across the whole project? Was it hardware, a flag, quantization, or something about the workload?
+- Pick one number from your benchmark you can't explain. Spend an hour finding out why. That hour is often the most valuable one of the project.
+
+</Curiosity>
+
+<Notebook id="capstone-journal" prompt="Capstone journal: decisions you made, numbers you measured, surprises, and links to your repo and report:" />
+
+<GoDeeper
+  links={[
+    { title: "vLLM documentation", url: "https://docs.vllm.ai/en/latest/", type: "docs", note: "Deployment guides (Kubernetes, Helm, KServe), production metrics, and design docs." },
+    { title: "llm-d: Kubernetes-native distributed inference", url: "https://github.com/llm-d/llm-d", type: "repo", note: "KV-aware routing and disaggregated serving on top of vLLM." },
+    { title: "NVIDIA Dynamo", url: "https://github.com/ai-dynamo/dynamo", type: "repo", note: "Datacenter-scale distributed inference with disaggregated prefill/decode." },
+    { title: "DistServe: Disaggregating Prefill and Decoding", url: "https://arxiv.org/abs/2401.09670", type: "paper", note: "Why splitting prefill and decode improves goodput." },
+    { title: "FlashAttention", url: "https://arxiv.org/abs/2205.14135", type: "paper", note: "The best introduction to IO-aware kernel design." },
+    { title: "Triton tutorials", url: "https://triton-lang.org/main/getting-started/tutorials/index.html", type: "docs", note: "Write GPU kernels in Python; start with vector add and fused softmax." },
+    { title: "Stas Bekman: Machine Learning Engineering Open Book", url: "https://github.com/stas00/ml-engineering", type: "repo", note: "The field manual for GPU clusters, networking, storage and debugging." }
+  ]}
+/>

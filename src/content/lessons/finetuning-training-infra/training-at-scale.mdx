@@ -1,0 +1,86 @@
+## Training at scale: the infra view
+
+Once a model or its training data outgrows one GPU, you're in distributed training. The parallelism ideas are the same ones you met in module 11, applied to training:
+
+| Technique | Splits | Communication | Use when |
+|---|---|---|---|
+| **Data parallel (DDP)** | the batch | all-reduce gradients every step | model fits on one GPU |
+| **ZeRO-1/2/3, FSDP** | optimizer state, gradients, and/or weights across data-parallel GPUs | all-gather weights, reduce-scatter grads | model state doesn't fit on one GPU |
+| **Tensor parallel** | each layer's matrices | all-reduce inside every layer | huge layers; needs NVLink, inside a node |
+| **Pipeline parallel** | groups of layers | send activations between stages | very deep models, across nodes |
+| **Context / sequence parallel** | the sequence | exchange attention blocks | very long contexts |
+| **Expert parallel** | MoE experts | all-to-all token routing | mixture-of-experts models |
+
+Big pretraining runs combine several ("3D/4D/5D parallelism"). For fine-tuning up to ~70B, **FSDP or DeepSpeed ZeRO-3 plus LoRA** covers most needs.
+
+### What the cluster needs
+
+- **Fast interconnect.** NVLink inside the node; InfiniBand or RoCE (400 Gb/s+ per GPU) between nodes. Gradient all-reduce happens every step; a slow network idles expensive GPUs.
+- **Storage that keeps up.** Data loading must outpace the GPUs, and checkpoints are huge: a full training checkpoint is ~16 bytes/param, so ~1.1 TB for a 70B model. Parallel filesystems (Lustre, GPFS, WEKA) or object storage with sharded async writes.
+- **A scheduler.** Training jobs are *gangs*: all 64 GPUs must start together or none should. Classic options:
+  - **Slurm**: the HPC default. `sbatch`, `srun`, partitions, fair-share queues. Most big labs still use it.
+  - **Kubernetes + gang scheduling**: Kueue, Volcano, or the Kubeflow Training Operator (PyTorchJob).
+  - **Ray**: Python-native, popular for RL and mixed train/serve pipelines (Ray Train, KubeRay).
+- **Experiment tracking.** Weights & Biases, MLflow, or TensorBoard: loss curves, configs, and which checkpoint came from which code.
+
+### Failures are normal at scale
+
+With thousands of GPUs, something breaks every few hours: a GPU throws Xid errors, a NIC flaps, a node hangs in NCCL. The Llama 3 paper reports hundreds of unexpected interruptions over a 54-day pretraining run, mostly hardware. So:
+
+- **Checkpoint often**, asynchronously, to durable storage. Measure the time to save and to restore.
+- **Make jobs resumable** from the last checkpoint automatically (data loader position included).
+- **Health-check nodes** before and during jobs; cordon bad ones and restart on spares.
+- **Watch for stragglers**: one slow GPU slows every synchronous step for everyone.
+
+<Lab id="finetuning-training-infra-resume" title="Kill a training run and resume it" level="intermediate" time="45 min" env="the setup from the previous lab">
+
+<NoGpu title="Works the same on CPU, MLX, or a notebook">
+
+Checkpoint and resume behaviour doesn't depend on the hardware. Use the CPU version of `train.py` from the previous box with `save_steps=10`. On a CPU you'll have plenty of time to inspect `checkpoint-10/` before killing the job. On Colab/Kaggle, "kill it hard" means **Runtime → Restart session**, which is also exactly what happens when a free session times out, so save `output_dir` to Google Drive or Kaggle's `/kaggle/working`. With MLX, `mlx_lm.lora` saves adapter checkpoints periodically and has a flag to resume from an adapter file (see `--help`).
+
+</NoGpu>
+
+
+The most important property of a training job at scale is that it survives being killed.
+
+<Step n={1} title="Start training with frequent checkpoints">
+
+Use `train.py` from the previous lab with `save_steps=20` and `save_total_limit=3`. Start it and let it pass two checkpoints (`qwen-lora/checkpoint-20`, `checkpoint-40`).
+
+</Step>
+
+<Step n={2} title="Kill it hard">
+
+```bash
+pkill -9 -f train.py
+```
+
+That simulates a node failure. Look at what's in `qwen-lora/checkpoint-40/`. Which files store the optimizer state, the scheduler, the RNG state?
+
+</Step>
+
+<Step n={3} title="Resume">
+
+Change the last lines to `trainer.train(resume_from_checkpoint=True)` and run again. Does the step counter continue from 40? Does the loss curve continue smoothly?
+
+</Step>
+
+<Step n={4} title="Measure the cost of checkpointing">
+
+Time how long each save takes and how big each checkpoint is. Now scale it: if a full (non-LoRA) checkpoint for a 70B model is ~1.1 TB and your storage writes 2 GB/s, how long is the GPU cluster paused per checkpoint if saving is synchronous?
+
+</Step>
+
+<Hint>
+Hugging Face Trainer checkpoints contain `optimizer.pt`, `scheduler.pt`, `rng_state.pth`, `trainer_state.json` and the adapter/model weights. `trainer_state.json` holds `global_step` and the log history.
+</Hint>
+
+<Solution>
+
+Resuming loads weights, optimizer and scheduler state and skips the data already seen, so `global_step` continues from 40 and the loss continues where it left off (small differences come from data loader shuffling and RNG).
+
+Back-of-envelope for step 4: 1.1 TB ÷ 2 GB/s ≈ 550 s ≈ 9 minutes per synchronous checkpoint. Checkpointing hourly would waste ~15% of cluster time. That's why large runs use **sharded** checkpoints (each GPU writes its own shard in parallel), **asynchronous** checkpointing (copy to CPU memory, keep training, write in the background), and fast parallel filesystems. PyTorch Distributed Checkpoint (DCP) supports both.
+
+</Solution>
+
+</Lab>

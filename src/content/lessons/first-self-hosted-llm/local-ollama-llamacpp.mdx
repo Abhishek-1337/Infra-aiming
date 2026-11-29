@@ -1,0 +1,58 @@
+<Lab id="first-self-hosted-llm-local" title="Local: Ollama and llama.cpp with an OpenAI-compatible API" level="beginner" time="40 min" env="laptop (8+ GB RAM)">
+
+<Step n={1} title="Ollama's API">
+
+```bash
+ollama pull qwen2.5:1.5b
+curl http://localhost:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "One sentence on KV caches."}]}'
+```
+
+</Step>
+
+<Step n={2} title="Call it from the OpenAI SDK">
+
+```python
+# uv pip install openai
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:11434/v1", api_key="unused")
+stream = client.chat.completions.create(
+    model="qwen2.5:1.5b", stream=True,
+    messages=[{"role": "user", "content": "Explain prefill vs decode in 3 bullets."}],
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+</Step>
+
+<Step n={3} title="Now the same with llama.cpp directly">
+
+Install llama.cpp (`brew install llama.cpp` on macOS, or a release binary / the `ghcr.io/ggml-org/llama.cpp:server` image), then:
+
+```bash
+llama-server -hf Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M --port 8080 -c 4096
+```
+
+Open `http://localhost:8080` for the built-in web UI, and point the Python script at `http://localhost:8080/v1`.
+
+</Step>
+
+<Step n={4} title="Measure">
+
+Time a 300-token answer from each. Note tokens/s and memory used (Activity Monitor / `top`). Compare with your predictions from module 02.
+
+</Step>
+
+<Hint>
+If `-hf` isn't supported by your build, download a `.gguf` file with `huggingface-cli download Qwen/Qwen2.5-1.5B-Instruct-GGUF --include "*q4_k_m*" --local-dir models` and use `-m models/<file>.gguf`. llama.cpp prints timing lines (`prompt eval time`, `eval time`) for every request.
+</Hint>
+
+<Solution>
+
+Both expose `/v1/chat/completions`, so the identical OpenAI client code works by only changing `base_url` and `model`. That portability is the point. A 1.5B Q4 model is ~1 GB, so on a modern laptop you'll typically see tens of tokens/s for decode and hundreds or thousands for prompt processing. The llama.cpp log separates the two: prefill is far faster per token than decode, for the reasons in module 03.
+
+</Solution>
+
+</Lab>

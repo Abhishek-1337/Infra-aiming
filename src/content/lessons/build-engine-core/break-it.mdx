@@ -1,0 +1,42 @@
+## Break it on purpose
+
+Each experiment takes about 5 minutes. Predict first, then run.
+
+1. **One seat.** Start the server with `--max-num-seqs 1` and bench at concurrency 16. TTFT should explode while ITL looks great. That's a single-user server pretending to be multi-user.
+2. **Block the event loop.** Add `time.sleep(0.5)` inside the completions handler (a stand-in for "tokenization is slow"). Every *other* stream freezes too. Then fix it with `await asyncio.to_thread(...)`.
+3. **Forget to abort.** Remove the abort-on-disconnect path, start 16 streaming curls, and Ctrl-C them. Watch `/health`: the engine keeps generating for clients that are gone.
+4. **Logits everywhere.** Compute the LM head for every packed token instead of only the last per sequence. How much slower are long-prompt requests?
+
+<PyRunner
+  title="A continuous-batching scheduler you can hack (no model, just the scheduling)"
+  code={`
+import random
+
+random.seed(1)
+MAX_SEQS, BUDGET = 4, 64            # seats, tokens per step
+reqs = [dict(id=i, prompt=random.choice([10, 40, 120]), out=random.choice([4, 16, 64]), arrive=i * 3)
+        for i in range(12)]
+waiting, running, done, t = [], [], [], 0
+for r in reqs: r.update(computed=0, generated=0)
+
+while len(done) < len(reqs):
+    waiting += [r for r in reqs if r["arrive"] == t]
+    budget, ran = BUDGET, []
+    for r in running:                                   # 1) running sequences first
+        need = r["prompt"] + r["generated"] - r["computed"]
+        n = min(need, budget); budget -= n; r["computed"] += n; ran.append((r["id"], n))
+    while waiting and budget > 0 and len(running) < MAX_SEQS:   # 2) admit newcomers
+        r = waiting.pop(0); n = min(r["prompt"], budget); budget -= n
+        r["computed"] += n; running.append(r); ran.append((r["id"], n))
+    for r in list(running):                             # 3) sample where a chunk reached the end
+        if r["computed"] == r["prompt"] + r["generated"]:
+            r["generated"] += 1
+            if r["generated"] == r["out"]:
+                running.remove(r); done.append((r["id"], t - r["arrive"]))
+    if t % 10 == 0: print(f"t={t:3d} step tokens={BUDGET-budget:3d} ran={ran}")
+    t += 1
+
+print("\\nlatency per request (steps):", sorted(done))
+print("Try: MAX_SEQS=1, BUDGET=8, or admit the SHORTEST prompt first instead of FIFO.")
+`}
+/>

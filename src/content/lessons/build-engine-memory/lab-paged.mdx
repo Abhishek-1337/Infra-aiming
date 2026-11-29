@@ -1,0 +1,48 @@
+<Lab id="build-engine-memory-paged" title="Implement the paged KV cache, preemption and prefix caching" level="advanced" time="3–4 h" env="laptop CPU, Apple Silicon or Colab T4">
+
+<Step n={1} title="block_manager.py + unit tests">
+
+Implement `allocate`, `free_seq`, ref counts and an LRU free list. Write unit tests *before* wiring it into the engine:
+
+- allocation is on demand (10 tokens with block size 4 is 3 blocks; growing to 12 is still 3; 13 is 4)
+- running out returns `False` and changes nothing
+- `free_seq` returns every block
+
+</Step>
+
+<Step n={2} title="PagedKVCache">
+
+Same slot-pool storage as `ContiguousKVCache`. `slots()` uses the block table, `allocate()` and `free()` delegate to the block manager. Add `--kv-cache paged|contiguous` and `--num-kv-blocks`.
+
+</Step>
+
+<Step n={3} title="Preemption">
+
+Add the preempt-on-allocation-failure loop to the scheduler. Test with an absurdly small cache (`num_kv_blocks=12, block_size=4`, 6 prompts). The output must still equal Hugging Face's, and `num_preemptions` must be greater than 0.
+
+</Step>
+
+<Step n={4} title="Prefix caching">
+
+Add `match_prefix` and `cache_full_blocks`. Write two tests: (a) a second request with a shared prefix gets hits; (b) a block that was freed and evicted is *not* matched afterwards. Then rerun the whole correctness suite with `enable_prefix_caching=True`.
+
+</Step>
+
+<Hint>
+
+The subtle bugs, in the order people usually hit them:
+
+1. **Matching the entire prompt.** If every prompt token is cached, the step has nothing to compute and produces no logits. Cap matches at `(len(prompt) - 1) // block_size` blocks.
+2. **Hashing a block before its K/V is written.** Only hash blocks that are fully *computed* (`num_computed_tokens // block_size`), after the step.
+3. **Reviving a free block** without removing it from the free list. The allocator then hands it to someone else while you're reading it.
+4. **Forgetting the chain.** Hashing only a block's own tokens makes "the cat sat" at position 0 and at position 512 collide, but their K/V differ (RoPE and the attention context differ).
+
+</Hint>
+
+<Solution>
+
+The reference is `tinyserve/block_manager.py`, `kv_cache.py` and `scheduler.py`, with tests in `tinyserve/tests/` (18 passing). In the reference engine, contiguous and paged modes share `AttnMeta` and the model completely; the only difference is `slots()`. If your paged mode needs changes inside the model, revisit the module 07 design.
+
+</Solution>
+
+</Lab>

@@ -1,0 +1,109 @@
+## Across replicas: load balancing for LLMs
+
+One engine is full. You start three. Now something has to spread requests across them.
+
+### L4 vs L7
+
+- An **L4 load balancer** (a cloud TCP/NLB, kube-proxy for a `ClusterIP` Service) spreads **connections**. It never sees a request. With HTTP keep-alive and HTTP/2, one client's thousands of requests can ride on a single connection to a single replica. Kubernetes Services are L4: "my 3 replicas are idle except one" is a classic first-week surprise.
+- An **L7 load balancer** (Envoy, NGINX, a gateway, tinyserve's router) parses HTTP and decides **per request**. It can read the body, so it can route on the prompt.
+
+LLM serving needs L7.
+
+### Why round robin isn't enough
+
+Round robin assumes requests cost about the same. LLM requests don't: prompt lengths and output lengths are heavy-tailed. A replica that drew three 30k-token prompts is drowning while its neighbours idle, and round robin keeps sending it its "fair" share.
+
+The fixes come from classic load-balancing research:
+
+- **Least outstanding requests**: send to the replica with the fewest requests in flight. The router can count in-flight requests itself, without asking anyone.
+- **Power of two choices**: pick 2 replicas at random, send to the less loaded. Mitzenmacher showed this gets exponentially better tail behaviour than random, almost as good as checking every replica, and it avoids the "thundering herd" where many routers with stale data all pick the same "best" replica.
+- **Load-aware with engine metrics**: use the engine's own numbers (queue depth, KV cache usage) instead of guessing from request counts. That's what the Kubernetes inference gateway and llm-d do (below).
+
+Predict first: at 85% load with heavy-tailed request costs, how much better is the p99 of power-of-two than round robin? 2×? 10×?
+
+<PyRunner
+  title="Load balancing simulator: random vs round robin vs power of two vs least outstanding"
+  packages={["numpy"]}
+  code={`import heapq
+import numpy as np
+
+rng = np.random.default_rng(0)
+N = 8            # replicas
+LOAD = 0.85      # average utilization (try 0.5, 0.85, 0.95)
+REQS = 20000
+# LLM-ish request cost: most are short, a few are huge (long prompts / long outputs)
+cost = rng.lognormal(mean=0.0, sigma=1.2, size=REQS)     # seconds of work
+rate = LOAD * N / cost.mean()                             # arrivals per second
+arrive = np.cumsum(rng.exponential(1 / rate, size=REQS))
+
+def simulate(policy):
+    free_at = [0.0] * N                 # each replica works FIFO, one request at a time
+    done = [[] for _ in range(N)]       # min-heaps of completion times = outstanding requests
+    lat = np.empty(REQS)
+    rr = 0
+    for i in range(REQS):
+        t = arrive[i]
+        for d in done:                  # forget requests that finished before t
+            while d and d[0] <= t:
+                heapq.heappop(d)
+        if policy == "round_robin":
+            k = rr % N; rr += 1
+        elif policy == "random":
+            k = int(rng.integers(N))
+        elif policy == "power_of_two":
+            a, b = rng.choice(N, 2, replace=False)
+            k = int(a if len(done[a]) <= len(done[b]) else b)
+        elif policy == "least_outstanding":
+            k = min(range(N), key=lambda j: len(done[j]))
+        start = max(t, free_at[k])
+        free_at[k] = start + cost[i]
+        heapq.heappush(done[k], free_at[k])
+        lat[i] = free_at[k] - t
+    return lat
+
+print(f"{N} replicas, {LOAD:.0%} load, request cost p50={np.median(cost):.2f}s p99={np.percentile(cost, 99):.1f}s")
+print(f"{'policy':18}{'mean':>8}{'p50':>8}{'p99':>8}   (seconds)")
+for p in ["random", "round_robin", "power_of_two", "least_outstanding"]:
+    lat = simulate(p)
+    print(f"{p:18}{lat.mean():8.2f}{np.median(lat):8.2f}{np.percentile(lat, 99):8.1f}")
+`}
+/>
+
+With the defaults you should see round robin's p99 around **130 s** and power-of-two around **37 s**, about 3.5× better, from looking at just two queues. Things to try:
+
+- `LOAD = 0.5`: do the policies still differ? (Load balancing matters most when you're busy.)
+- `sigma=0.1` (all requests cost the same): round robin becomes nearly optimal. That's the web-server world it was designed for.
+- Make the router **blind to some requests** (only count every other one) to model stale information. Which policy degrades most gracefully?
+
+### Prefix-aware routing: route to the cache
+
+Module 08 showed prefix caching cutting TTFT from 813 ms to 103 ms when prompts share a long prefix. But a prefix cache is **per replica**. With round robin across 3 replicas, every replica computes every system prompt, and under memory pressure they each evict each other's prefixes. You pay for 3 caches and get the hit rate of one.
+
+**Prefix-aware routing** sends requests that share a prefix to the same replica:
+
+- **Hash the first N characters** (or tokens) of the prompt, which is usually the system prompt, few-shot examples or the shared document.
+- Put replicas on a **consistent-hash ring** (each replica owns many virtual points), so adding or removing a replica remaps only about 1/N of the prefixes rather than all of them.
+- Use **bounded loads** (Mirrokni et al., Google): walk the ring, but skip a replica already carrying more than `c` × the average load. Without this, one viral system prompt melts one replica while the others idle.
+
+```python
+def pick(self, candidates, key):
+    total = sum(b.inflight for b in candidates) + 1
+    bound = max(1.0, self.load_factor * total / len(candidates))
+    for b in self.walk(key):                    # replicas in ring order from hash(key)
+        if b in candidates and b.inflight + 1 <= bound:
+            return b
+    return min(candidates, key=lambda b: b.inflight)
+```
+
+A close cousin is **session affinity**: keep a multi-turn conversation on one replica (hash a session or user id), because turn N's prompt is turn N−1's prompt plus a few lines.
+
+### What production routers do
+
+You're building a small version of real systems. The specifics move fast, so check each project's docs:
+
+- **Kubernetes Gateway API Inference Extension**: adds `InferencePool` and model-aware routing to Gateway API implementations (Envoy-based gateways, among others). An "endpoint picker" chooses a pod using live metrics such as queue length, KV-cache utilization and LoRA adapter affinity.
+- **llm-d**: Kubernetes-native distributed inference. Its inference scheduler scores pods with pluggable scorers (load, KV-cache/prefix-cache awareness) and supports disaggregated prefill/decode.
+- **vLLM production-stack**: a Helm-deployable stack with a router offering round-robin, session-based and prefix-aware routing, plus observability.
+- **SGLang router**: cache-aware load balancing that keeps an approximate radix tree of what each worker has cached, and balances against load when imbalance grows.
+
+All of them combine **cache affinity** with **load** (and health), because pure affinity melts hot replicas and pure load-balancing throws caches away.

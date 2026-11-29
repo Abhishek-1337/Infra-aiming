@@ -1,0 +1,42 @@
+## Step 3: the forward pass, written by you
+
+To control the KV cache layout (which you need for batching and for paging in module 08), you need your own model code. A Llama-family decoder is about 150 lines. Name your modules exactly like Hugging Face's so the checkpoint loads 1:1:
+
+```python
+class Attention(nn.Module):           # model.layers.N.self_attn
+    def __init__(self, cfg, layer_idx):
+        super().__init__()
+        self.q_proj = nn.Linear(cfg.hidden_size, cfg.num_heads * cfg.head_dim, bias=cfg.qkv_bias)
+        self.k_proj = nn.Linear(cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim, bias=cfg.qkv_bias)
+        self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim, bias=cfg.qkv_bias)
+        self.o_proj = nn.Linear(cfg.num_heads * cfg.head_dim, cfg.hidden_size, bias=False)
+
+class MLP(nn.Module):                  # model.layers.N.mlp  (SwiGLU)
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+class RMSNorm(nn.Module):
+    def forward(self, x):
+        x32 = x.float()
+        return self.weight * (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype)
+```
+
+Each decoder layer is `h = h + attn(norm1(h))`, then `h = h + mlp(norm2(h))`. The rest of the model:
+
+- **RoPE.** Rotate the halves of q and k by angles `position × inv_freq`, where `inv_freq = 1 / theta^(2i/d)`. Llama 3.1+ rescales the low frequencies (`rope_scaling.rope_type == "llama3"`). Handle it, or refuse such models loudly.
+- **GQA (grouped-query attention).** 9 query heads share 3 KV heads, so `repeat_interleave` K/V by 3 before attention. This is why the KV cache is 3× smaller than the query projection suggests.
+- **Tied embeddings.** SmolLM2 has no `lm_head.weight` in the checkpoint; it reuses `embed_tokens.weight`.
+
+Load the weights with `safetensors.torch.load_file`, build the model on the `meta` device, and `load_state_dict(..., assign=True)`, so no memory is wasted on random initialisation.
+
+<Callout type="warn" title="Test correctness before speed. Always.">
+Your greedy output must equal Hugging Face's `generate` **token for token**. If it doesn't, every benchmark you run later is measuring a broken engine. With float32 on CPU, the reference implementation's logits match HF's with a max difference of 0.0. Write this test now and keep it running for the rest of the project.
+</Callout>
+
+```python
+def test_matches_hf(engine, hf_model, tok):
+    for p in PROMPTS:
+        ids = tok(p)["input_ids"]
+        ref = hf_model.generate(torch.tensor([ids]), max_new_tokens=32, do_sample=False)[0, len(ids):].tolist()
+        assert engine.generate([ids], SamplingParams(max_tokens=32))[0] == ref
+```

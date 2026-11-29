@@ -1,0 +1,34 @@
+<Lab id="capstone-m4-observability" title="M4 · Metrics, dashboards and SLOs" level="intermediate" time="3 h" env="kube-prometheus-stack (Helm) + DCGM exporter">
+
+<NoGpu title="Engine metrics from the simulator or llama-server; skip DCGM">
+
+Scrape `llama-server --metrics` (`llamacpp:*` names) or llm-d-inference-sim (`vllm:*` names, so the PromQL and dashboards match the GPU edition exactly). In place of the GPU row, add node-exporter CPU and memory panels, and add a text panel listing the DCGM metrics you'd use (`DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_POWER_USAGE`, Xid errors) and what each alert would be. SLOs are about user latency, so they work exactly the same.
+
+</NoGpu>
+
+
+<Step n={1} title="Scrape everything">
+
+Scrape vLLM `/metrics`, the gateway's metrics, and the DCGM exporter. Confirm in Prometheus that `vllm:` and `DCGM_FI_` series exist.
+
+</Step>
+
+<Step n={2} title="Build one dashboard that answers 'are we OK?'">
+
+At minimum: request rate, p50/p95 TTFT, p95 inter-token latency, running vs waiting requests, KV cache usage, generation tokens/s, GPU utilization, GPU memory, errors and 429s by key.
+
+</Step>
+
+<Step n={3} title="Write SLOs and one alert">
+
+Example: "95% of requests get their first token within 1.5 s over 30 days". Add an alert on fast burn of that budget.
+
+</Step>
+
+**Acceptance criteria**
+
+- Dashboard screenshot under load and idle
+- SLOs written down with their reasoning
+- An alert that fires during your M5 overload test
+
+</Lab>
